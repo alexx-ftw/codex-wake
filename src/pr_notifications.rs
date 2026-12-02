@@ -2807,6 +2807,41 @@ mod tests {
     }
 
     #[test]
+    fn unregistered_event_remains_replayable_after_arbitrary_delay() {
+        let db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        let at = "2025-01-02T00:00:00Z";
+        let second = timestamp_second(&db, at).unwrap();
+        let boundary = timestamp_second(&db, "2025-01-01T00:00:00Z").unwrap();
+        let source = r#"{"pull_request":{"updated_at":"2025-01-02T00:00:00Z"}}"#;
+        journal_row(&db, "closed", "late-event", at, source);
+
+        assert_eq!(retain_event_journal(&db, i64::MAX).unwrap(), 0);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM automatic_pr_event_journal WHERE event_key='late-event'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            1,
+            "without a listener, the journal is the only replay source",
+        );
+
+        let thread = "11111111-1111-4111-8111-111111111111";
+        register_in_since(&db, "pull_request", "owner/repo", "7", thread, boundary).unwrap();
+        let replayed: (String, i64, String) = db
+            .query_row(
+                "SELECT event,event_at_sec,source FROM automatic_pr_notifications
+                 WHERE thread=?1 AND event_key='late-event'",
+                [thread],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(replayed, ("closed".into(), second, source.into()));
+    }
+
+    #[test]
     fn retention_fails_closed_for_active_pre_observations() {
         let db = Connection::open_in_memory().unwrap();
         let at = "2025-01-01T00:00:00Z";

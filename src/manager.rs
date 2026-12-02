@@ -1074,7 +1074,9 @@ pub fn run_receiver(config: &Config) -> Result<()> {
                                     deadline
                                         .checked_duration_since(std::time::Instant::now())
                                         .filter(|timeout| !timeout.is_zero())
-                                        .context("Native wake recovery deadline expired")
+                                        .ok_or_else(|| {
+                                            anyhow::Error::new(NativeWakeRecoveryDeadlineExpired)
+                                        })
                                 };
                                 let accepted_ids = accepted_ids.iter().cloned().collect();
                                 let result = start_accepted_native_message(
@@ -1699,6 +1701,16 @@ fn execution_evidence(
     client_ids: &HashSet<String>,
     call: &mut impl FnMut(&str, Value) -> Result<Value>,
 ) -> Result<HashSet<String>> {
+    execution_evidence_with_completed_scan(db, thread, client_ids, false, call)
+}
+
+fn execution_evidence_with_completed_scan(
+    db: &rusqlite::Connection,
+    thread: &str,
+    client_ids: &HashSet<String>,
+    reuse_completed_scan: bool,
+    call: &mut impl FnMut(&str, Value) -> Result<Value>,
+) -> Result<HashSet<String>> {
     crate::delivery_evidence::initialize(db)?;
     let mut sorted_ids = client_ids.iter().collect::<Vec<_>>();
     sorted_ids.sort_unstable();
@@ -1732,21 +1744,28 @@ fn execution_evidence(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let (mut cursor, mut seen_cursors, persisted_observed) = match checkpoint {
+    let (mut cursor, mut seen_cursors, persisted_observed, completed) = match checkpoint {
         Some((next, observed_json, seen_json)) => (
-            Some(next),
+            (!next.is_empty()).then_some(next.clone()),
             serde_json::from_str::<HashSet<String>>(&seen_json)
                 .context("Stored history cursor checkpoint is invalid")?,
             serde_json::from_str::<HashSet<String>>(&observed_json)
                 .context("Stored history evidence checkpoint is invalid")?,
+            next.is_empty(),
         ),
-        None => (None, HashSet::new(), HashSet::new()),
+        None => (None, HashSet::new(), HashSet::new(), false),
     };
     observed.extend(
         persisted_observed
             .into_iter()
             .filter(|client_id| client_ids.contains(client_id)),
     );
+    if completed {
+        if reuse_completed_scan {
+            return Ok(observed);
+        }
+        seen_cursors.clear();
+    }
     loop {
         let mut params = json!({
             "threadId":thread,
@@ -1782,9 +1801,16 @@ fn execution_evidence(
         }
         match &page["nextCursor"] {
             Value::Null => {
+                // Empty next_cursor marks a completed scan without changing the existing schema.
+                let observed_json = serde_json::to_string(&observed)?;
+                let seen_json = serde_json::to_string(&seen_cursors)?;
                 db.execute(
-                    "DELETE FROM native_history_scan_checkpoint WHERE target_thread=?1 AND accepted_scope=?2",
-                    rusqlite::params![thread, scope],
+                    "INSERT INTO native_history_scan_checkpoint
+                         (target_thread,accepted_scope,next_cursor,observed_ids,seen_cursors)
+                     VALUES(?1,?2,'',?3,?4)
+                     ON CONFLICT(target_thread,accepted_scope) DO UPDATE SET
+                         next_cursor='',observed_ids=excluded.observed_ids,seen_cursors=excluded.seen_cursors",
+                    rusqlite::params![thread, scope, observed_json, seen_json],
                 )?;
                 return Ok(observed);
             }
@@ -1808,6 +1834,33 @@ fn execution_evidence(
             _ => anyhow::bail!("History returned an invalid or repeated cursor"),
         }
     }
+}
+
+#[derive(Debug)]
+struct NativeWakeRecoveryDeadlineExpired;
+
+impl std::fmt::Display for NativeWakeRecoveryDeadlineExpired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Native wake recovery deadline expired before RPC")
+    }
+}
+
+impl std::error::Error for NativeWakeRecoveryDeadlineExpired {}
+
+fn clear_completed_history_scan_checkpoint(
+    db: &rusqlite::Connection,
+    thread: &str,
+    client_ids: &HashSet<String>,
+) -> Result<()> {
+    let mut sorted_ids = client_ids.iter().collect::<Vec<_>>();
+    sorted_ids.sort_unstable();
+    let scope = format!("{:x}", Sha256::digest(serde_json::to_vec(&sorted_ids)?));
+    db.execute(
+        "DELETE FROM native_history_scan_checkpoint
+         WHERE target_thread=?1 AND accepted_scope=?2 AND next_cursor=''",
+        rusqlite::params![thread, scope],
+    )?;
+    Ok(())
 }
 
 fn start_accepted_native_message(
@@ -1863,7 +1916,18 @@ fn start_accepted_native_message(
             accepted_items.entry(client_id).or_default().push(queued_id);
         }
     }
-    let mut observed = execution_evidence(db, thread, accepted_ids, call)?;
+    let reuse_completed_scan = accepted_ids.iter().all(|client_id| {
+        accepted_items
+            .get(client_id.as_str())
+            .is_some_and(|queued_ids| queued_ids.len() == 1)
+    });
+    let mut observed = execution_evidence_with_completed_scan(
+        db,
+        thread,
+        accepted_ids,
+        reuse_completed_scan,
+        call,
+    )?;
     let queued_to_start = initial_items.iter().find_map(|item| {
         let client_id = item.get("clientUserMessageId")?.as_str()?;
         let queued_ids = accepted_items.get(client_id)?;
@@ -1877,10 +1941,18 @@ fn start_accepted_native_message(
     {
         // Codex rechecks idle state atomically at start_turn_if_idle and retains the
         // queued item unless the turn actually starts. A lost response stays uncertain.
-        call(
+        if let Err(error) = call(
             "thread/queue/start",
             json!({"threadId":thread,"queuedSubmissionId":queued_id}),
-        )?;
+        ) {
+            if error
+                .downcast_ref::<NativeWakeRecoveryDeadlineExpired>()
+                .is_none()
+            {
+                clear_completed_history_scan_checkpoint(db, thread, accepted_ids)?;
+            }
+            return Err(error);
+        }
         started_client_id = Some(client_id);
         observed = execution_evidence(db, thread, accepted_ids, call)?;
     }
@@ -2459,11 +2531,13 @@ mod tests {
                     ),
                     "thread/turns/list" => {
                         history_reads.set(history_reads.get() + 1);
-                        Ok(if resume_started_item || history_reads.get() > 2 {
-                            json!({"data":[{"items":[{"type":"userMessage","clientId":accepted_id}]}],"nextCursor":null})
-                        } else {
-                            json!({"data":[],"nextCursor":null})
-                        })
+                        Ok(
+                            if resume_started_item || starts.get() > 0 || history_reads.get() > 2 {
+                                json!({"data":[{"items":[{"type":"userMessage","clientId":accepted_id}]}],"nextCursor":null})
+                            } else {
+                                json!({"data":[],"nextCursor":null})
+                            },
+                        )
                     }
                     "thread/queue/start" => {
                         starts.set(starts.get() + 1);
@@ -2638,6 +2712,128 @@ mod tests {
             )
             .unwrap();
         assert_eq!(checkpoint_count, 0);
+    }
+
+    #[test]
+    fn completed_history_checkpoint_survives_deadline_before_queue_start() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let id = "10000000-0000-4000-8000-000000000059".to_owned();
+        let accepted = HashSet::from([id.clone()]);
+        let queued_id = "queued-submission-59";
+        let mut history_calls = 0;
+        let first = start_accepted_native_message(
+            &db,
+            RECOVERY_THREAD,
+            &accepted,
+            &mut |method, params| match method {
+                "thread/read" => Ok(json!({"thread":{"status":{"type":"idle"}}})),
+                "thread/queue/list" => Ok(json!({"data":[
+                    {"id":queued_id,"clientUserMessageId":id}
+                ],"nextCursor":null})),
+                "thread/turns/list" => {
+                    history_calls += 1;
+                    let cursor = params.get("cursor").and_then(Value::as_str);
+                    Ok(match cursor {
+                        None => json!({"data":[],"nextCursor":"older-1"}),
+                        Some("older-1") => json!({"data":[],"nextCursor":"older-2"}),
+                        Some("older-2") => json!({"data":[],"nextCursor":null}),
+                        other => panic!("unexpected history cursor {other:?}"),
+                    })
+                }
+                "thread/queue/start" => {
+                    assert_eq!(params["queuedSubmissionId"], queued_id);
+                    Err(anyhow::Error::new(NativeWakeRecoveryDeadlineExpired))
+                }
+                other => panic!("unexpected recovery RPC {other}"),
+            },
+        );
+        assert!(first.is_err());
+        assert_eq!(history_calls, 3);
+
+        let mut retry_history_cursors = Vec::new();
+        let retry = start_accepted_native_message(
+            &db,
+            RECOVERY_THREAD,
+            &accepted,
+            &mut |method, params| match method {
+                "thread/read" => Ok(json!({"thread":{"status":{"type":"idle"}}})),
+                "thread/queue/list" => Ok(json!({"data":[
+                    {"id":queued_id,"clientUserMessageId":id}
+                ],"nextCursor":null})),
+                "thread/queue/start" => {
+                    assert_eq!(params["queuedSubmissionId"], queued_id);
+                    Ok(json!({"turn":{"id":"started-59"}}))
+                }
+                "thread/turns/list" => {
+                    retry_history_cursors.push(
+                        params
+                            .get("cursor")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    );
+                    Ok(json!({"data":[{"items":[{
+                        "type":"userMessage","clientId":id
+                    }]}],"nextCursor":null}))
+                }
+                other => panic!("unexpected recovery RPC {other}"),
+            },
+        );
+        assert!(retry.is_ok());
+        assert_eq!(retry_history_cursors, [None]);
+    }
+
+    #[test]
+    fn ambiguous_queue_start_timeout_invalidates_completed_history_checkpoint() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let id = "10000000-0000-4000-8000-000000000060".to_owned();
+        let accepted = HashSet::from([id.clone()]);
+        let queued_id = "queued-submission-60";
+        let first = start_accepted_native_message(
+            &db,
+            RECOVERY_THREAD,
+            &accepted,
+            &mut |method, params| match method {
+                "thread/read" => Ok(json!({"thread":{"status":{"type":"idle"}}})),
+                "thread/queue/list" => Ok(json!({"data":[
+                    {"id":queued_id,"clientUserMessageId":id}
+                ],"nextCursor":null})),
+                "thread/turns/list" => Ok(match params.get("cursor").and_then(Value::as_str) {
+                    None => json!({"data":[],"nextCursor":"older-1"}),
+                    Some("older-1") => json!({"data":[],"nextCursor":"older-2"}),
+                    Some("older-2") => json!({"data":[],"nextCursor":null}),
+                    other => panic!("unexpected history cursor {other:?}"),
+                }),
+                "thread/queue/start" => anyhow::bail!("response timed out after send"),
+                other => panic!("unexpected recovery RPC {other}"),
+            },
+        );
+        assert!(first.is_err());
+
+        let mut history_cursors = Vec::new();
+        let retry = start_accepted_native_message(
+            &db,
+            RECOVERY_THREAD,
+            &accepted,
+            &mut |method, params| match method {
+                "thread/read" => Ok(json!({"thread":{"status":{"type":"idle"}}})),
+                "thread/queue/list" => Ok(json!({"data":[],"nextCursor":null})),
+                "thread/turns/list" => {
+                    history_cursors.push(
+                        params
+                            .get("cursor")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    );
+                    Ok(json!({"data":[{"items":[{
+                        "type":"userMessage","clientId":id
+                    }]}],"nextCursor":null}))
+                }
+                "thread/queue/start" => panic!("must confirm evidence before retrying start"),
+                other => panic!("unexpected recovery RPC {other}"),
+            },
+        );
+        assert!(retry.is_ok());
+        assert_eq!(history_cursors, [None]);
     }
 
     #[test]
