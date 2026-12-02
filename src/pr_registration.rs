@@ -597,6 +597,122 @@ mod tests {
     }
 
     #[test]
+    fn parent_pr_registers_once_while_subagent_creation_stays_unattributed() {
+        let mut db = Connection::open_in_memory().unwrap();
+        let now = unix_now_ms();
+        let parent = "11111111-1111-4111-8111-111111111111";
+        let child = "22222222-2222-4222-8222-222222222222";
+        let command = "gh pr create --repo owner/repo --title observed";
+        let transport = FixtureTransport {
+            created_at: utc_timestamp(now),
+        };
+        let parent_pre = serde_json::json!({
+            "hook_event_name":"PreToolUse",
+            "session_id":parent,
+            "turn_id":"turn-parent",
+            "tool_use_id":"call-parent",
+            "tool_name":"Bash",
+            "tool_input":{"command":command}
+        });
+        crate::pr_observation::record_pre_tool_use(&mut db, &parent_pre, now, 60_000).unwrap();
+        let parent_post = serde_json::json!({
+            "hook_event_name":"PostToolUse",
+            "session_id":parent,
+            "turn_id":"turn-parent",
+            "tool_use_id":"call-parent",
+            "tool_name":"Bash",
+            "tool_input":{"command":command},
+            "tool_response":"https://github.com/owner/repo/pull/42"
+        });
+        let result = crate::pr_observation::handle_post_tool_use(
+            &mut db,
+            &parent_post,
+            &transport,
+            Duration::from_secs(2),
+            60_000,
+        )
+        .unwrap();
+        let crate::pr_observation::HandleResult::Candidate { record, .. } = result else {
+            panic!("expected a parent PR candidate");
+        };
+        assert_eq!(
+            record.state,
+            crate::pr_observation::CandidateState::Verified
+        );
+        let claimed = crate::pr_observation::claim_verified_pending(&mut db, now, 60_000, 1)
+            .unwrap()
+            .remove(0);
+        assert!(register_claimed_candidate(&mut db, &claimed, now + 60_000).unwrap());
+
+        let child_pre = serde_json::json!({
+            "hook_event_name":"PreToolUse",
+            "session_id":parent,
+            "agent_id":child,
+            "turn_id":"turn-child",
+            "tool_use_id":"call-child",
+            "tool_name":"Bash",
+            "tool_input":{"command":command}
+        });
+        assert!(!crate::pr_observation::is_relevant_pre_tool_use(&child_pre));
+        assert_eq!(
+            crate::pr_observation::record_pre_tool_use(&mut db, &child_pre, now, 60_000).unwrap(),
+            crate::pr_observation::PreRecord::Ignored
+        );
+        let child_post = serde_json::json!({
+            "hook_event_name":"PostToolUse",
+            "session_id":parent,
+            "agent_id":child,
+            "turn_id":"turn-child",
+            "tool_use_id":"call-child",
+            "tool_name":"Bash",
+            "tool_input":{"command":command},
+            "tool_response":"https://github.com/owner/repo/pull/42"
+        });
+        let result = crate::pr_observation::handle_post_tool_use(
+            &mut db,
+            &child_post,
+            &transport,
+            Duration::from_secs(2),
+            60_000,
+        )
+        .unwrap();
+        let crate::pr_observation::HandleResult::Candidate { record, .. } = result else {
+            panic!("expected the subagent candidate to be retained");
+        };
+        assert_eq!(
+            record.state,
+            crate::pr_observation::CandidateState::Ambiguous
+        );
+        assert_eq!(record.session_id, None);
+        assert_eq!(
+            record.reason.as_deref(),
+            Some("subagent tool hook has no reliable destination session")
+        );
+        assert!(
+            crate::pr_observation::claim_verified_pending(&mut db, now, 60_000, 1)
+                .unwrap()
+                .is_empty()
+        );
+
+        let parent_registrations: (i64, i64, i64) = db
+            .query_row(
+                "SELECT
+                    (SELECT count(*) FROM automatic_pr_notification_listeners),
+                    (SELECT count(*) FROM pr_ci_trackers),
+                    (SELECT count(*) FROM automatic_pr_rules)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(parent_registrations.2, 1);
+        assert_eq!(
+            parent_registrations.0, 2,
+            "one registration has pull-request and review listeners"
+        );
+        assert_eq!(parent_registrations.1, 1);
+    }
+
+    #[test]
     fn persisted_ambiguous_pre_blocks_pending_registration() {
         let mut db = Connection::open_in_memory().unwrap();
         let now = unix_now_ms();

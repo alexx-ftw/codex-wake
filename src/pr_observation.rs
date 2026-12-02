@@ -729,7 +729,9 @@ fn candidate_result(
 /// Cheap, side-effect-free gate for `PreToolUse`: callers can skip opening the
 /// database entirely for unrelated tools. Malformed/unknown input is false.
 pub fn is_relevant_pre_tool_use(event: &Value) -> bool {
-    if event.get("hook_event_name").and_then(Value::as_str) != Some("PreToolUse") {
+    if event.get("hook_event_name").and_then(Value::as_str) != Some("PreToolUse")
+        || has_agent_id(event)
+    {
         return false;
     }
     let Some(tool_name) = event.get("tool_name").and_then(Value::as_str) else {
@@ -738,6 +740,11 @@ pub fn is_relevant_pre_tool_use(event: &Value) -> bool {
     event
         .get("tool_input")
         .is_some_and(|input| is_pr_creation_intent(tool_name, input))
+}
+
+// `agent_id` identifies a child execution, not a destination chat session.
+fn has_agent_id(event: &Value) -> bool {
+    nonempty(event.get("agent_id").and_then(Value::as_str)).is_some()
 }
 
 fn claim_candidates(
@@ -836,6 +843,10 @@ pub fn record_pre_tool_use(
 ) -> Result<PreRecord> {
     initialize(db)?;
     cleanup_expired_pre(db, observed_at_ms)?;
+
+    if has_agent_id(event) {
+        return Ok(PreRecord::Ignored);
+    }
 
     let Some(tool_name) = event.get("tool_name").and_then(Value::as_str) else {
         return Ok(PreRecord::Ignored);
@@ -998,14 +1009,22 @@ pub fn handle_post_tool_use(
         .get("tool_name")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let session_id = nonempty(event.get("session_id").and_then(Value::as_str));
+    let agent_id = nonempty(event.get("agent_id").and_then(Value::as_str));
+    let session_id = if agent_id.is_some() {
+        None
+    } else {
+        nonempty(event.get("session_id").and_then(Value::as_str))
+    };
     let turn_id = nonempty(event.get("turn_id").and_then(Value::as_str));
     let input_digest = event
         .get("tool_input")
         .and_then(|input| input_digest(input).ok().flatten());
     let now_ms = unix_now_ms();
+    let invocation_session_id = agent_id
+        .as_deref()
+        .map(|agent_id| format!("agent:{agent_id}"));
     let invocation_key = candidate_invocation_key(
-        session_id.as_deref(),
+        invocation_session_id.as_deref().or(session_id.as_deref()),
         turn_id.as_deref(),
         post_id.as_deref(),
         tool_name,
@@ -1075,6 +1094,15 @@ pub fn handle_post_tool_use(
     // during capture, the original post environment cannot be reconstructed;
     // the durable ambiguous state requires attention instead of inventing it.
     tx.commit()?;
+    if agent_id.is_some() {
+        db.execute(
+            "UPDATE pr_hook_candidates SET state='ambiguous',
+             reason='subagent tool hook has no reliable destination session',
+             updated_at_ms=?1 WHERE id=?2 AND consumed_at_ms IS NULL",
+            params![now_ms, candidate_id],
+        )?;
+        return candidate_result(db, candidate_id, None);
+    }
     #[cfg(test)]
     if TEST_INTERRUPT_POST_CAPTURE.with(|flag| flag.get()) {
         return Err(anyhow!(
@@ -3709,6 +3737,67 @@ mod tests {
             .unwrap();
         assert_eq!(stored.len(), 64);
         assert!(!stored.contains("repository_full_name"));
+    }
+
+    #[test]
+    fn subagent_hooks_do_not_attribute_pr_creation_to_parent_session() {
+        let mut db = Connection::open_in_memory().unwrap();
+        let session = "11111111-1111-4111-8111-111111111111";
+        let child = "22222222-2222-4222-8222-222222222222";
+        let command = "gh pr create --repo acme/widget --title child";
+        let mut child_pre = pre(session, "turn-child", "call-child", command);
+        child_pre["agent_id"] = json!(child);
+        assert!(!is_relevant_pre_tool_use(&child_pre));
+        assert_eq!(
+            record_pre_tool_use(&mut db, &child_pre, unix_now_ms(), 60_000).unwrap(),
+            PreRecord::Ignored
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM pr_hook_pre_observations", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap(),
+            0
+        );
+
+        let mut post = post(session, "turn-child", Some("call-child"), command);
+        post["agent_id"] = json!(child);
+        let transport = FixtureTransport {
+            response: Ok(fixture_response()),
+            calls: Cell::new(0),
+        };
+        let first =
+            handle_post_tool_use(&mut db, &post, &transport, Duration::from_secs(2), 60_000)
+                .unwrap();
+        let HandleResult::Candidate { record, .. } = first else {
+            panic!("expected a retained child candidate");
+        };
+        assert_eq!(record.state, CandidateState::Ambiguous);
+        assert_eq!(record.session_id, None);
+        assert_eq!(
+            record.reason.as_deref(),
+            Some("subagent tool hook has no reliable destination session")
+        );
+        assert_eq!(transport.calls.get(), 0);
+
+        let repeated =
+            handle_post_tool_use(&mut db, &post, &transport, Duration::from_secs(2), 60_000)
+                .unwrap();
+        let HandleResult::Candidate {
+            record: duplicate, ..
+        } = repeated
+        else {
+            panic!("expected the repeated child candidate");
+        };
+        assert_eq!(duplicate.id, record.id);
+        assert!(
+            claim_verified_pending(&mut db, unix_now_ms(), 60_000, 1)
+                .unwrap()
+                .is_empty()
+        );
+
+        let parent_pre = pre(session, "turn-parent", "call-parent", command);
+        assert!(is_relevant_pre_tool_use(&parent_pre));
     }
 
     #[test]
