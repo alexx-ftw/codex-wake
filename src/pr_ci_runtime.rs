@@ -2087,6 +2087,45 @@ mod tests {
     fn raw_clone_child_retaining_fd_observes_parent_drop_release_flock() {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
+        struct Child(libc::pid_t);
+        impl Child {
+            fn terminate_and_reap(&mut self) -> (libc::c_int, libc::pid_t, libc::c_int) {
+                let killed = unsafe { libc::kill(self.0, libc::SIGKILL) };
+                let mut status = 0;
+                let waited = loop {
+                    let result = unsafe { libc::waitpid(self.0, &mut status, 0) };
+                    if result < 0
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
+                        continue;
+                    }
+                    break result;
+                };
+                if waited == self.0 {
+                    self.0 = 0;
+                }
+                (killed, waited, status)
+            }
+        }
+        impl Drop for Child {
+            fn drop(&mut self) {
+                if self.0 > 0 {
+                    unsafe { libc::kill(self.0, libc::SIGKILL) };
+                    let mut status = 0;
+                    loop {
+                        let waited = unsafe { libc::waitpid(self.0, &mut status, 0) };
+                        if waited == self.0
+                            || (waited < 0
+                                && std::io::Error::last_os_error().kind()
+                                    != std::io::ErrorKind::Interrupted)
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         let db = Connection::open_in_memory().unwrap();
         let id = "11111111-1111-4111-8111-111111111113";
         let lock = try_native_wake_lock(&db, id).unwrap().unwrap();
@@ -2145,6 +2184,7 @@ mod tests {
                 libc::_exit(0);
             }
         }
+        let mut child = Child(pid);
         drop((status_writer, command_reader));
         let mut inherited = false;
         let first_read = unsafe {
@@ -2173,9 +2213,7 @@ mod tests {
                 1,
             )
         };
-        let mut child_status = 0;
-        let killed = unsafe { libc::kill(pid, libc::SIGKILL) };
-        let waited = unsafe { libc::waitpid(pid, &mut child_status, 0) };
+        let (killed, waited, child_status) = child.terminate_and_reap();
         assert_eq!((first_read, second_read, command_write), (1, 1, 1));
         assert!(
             inherited && retained,
@@ -3609,26 +3647,37 @@ esac
         });
         let files = [&leader_file, &descendant_file];
         let deadline = Instant::now() + Duration::from_secs(1);
-        while !files.iter().all(|path| path.exists()) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-        let ready = files.iter().all(|path| path.exists());
-        let pidfds = if ready {
-            files
+        let mut pidfds = None;
+        while pidfds.is_none() && Instant::now() < deadline {
+            let pids = files
                 .iter()
                 .map(|path| {
-                    let pid: libc::pid_t =
-                        fs::read_to_string(path).unwrap().trim().parse().unwrap();
-                    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as libc::c_int };
-                    (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+                    fs::read_to_string(path)
+                        .ok()?
+                        .trim()
+                        .parse::<libc::pid_t>()
+                        .ok()
+                        .filter(|pid| *pid > 0)
                 })
-                .collect::<Option<Vec<_>>>()
-        } else {
-            None
-        };
+                .collect::<Option<Vec<_>>>();
+            if let Some(pids) = pids {
+                pidfds = pids
+                    .iter()
+                    .map(|pid| {
+                        let fd =
+                            unsafe { libc::syscall(libc::SYS_pidfd_open, *pid, 0) as libc::c_int };
+                        (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+                    })
+                    .collect::<Option<Vec<_>>>();
+            }
+            if pidfds.is_none() {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         let result = worker.join().unwrap();
-        assert!(ready, "fallback gh process tree did not become ready");
-        let pidfds = pidfds.expect("open pidfds for the live fallback process tree");
+        let pidfds = pidfds.expect(
+            "fallback gh process tree did not publish complete live PIDs before the deadline",
+        );
         let error = result.unwrap_err().to_string();
         assert!(error.contains("timed out"), "{error}");
 

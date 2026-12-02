@@ -18,6 +18,7 @@ const MAX_OUTPUT: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(20);
 const INTERVAL_MS: i64 = 60_000;
 const MAX_BACKOFF_MS: i64 = 3_600_000;
+const TIMELINE_CACHE_BATCH_SIZE: usize = 16;
 
 pub fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -36,6 +37,10 @@ pub fn initialize(db: &Connection) -> Result<()> {
 /// Poll only resources with waiting registrations. `gh` is the configured executable path.
 pub fn tick(db: &Connection, gh: &Path) -> Result<Value> {
     tick_with(db, now_ms(), |route, etag| github_fetch(gh, route, etag))
+}
+
+pub(crate) fn tick_and_check_journal_gc(db: &Connection, gh: &Path) -> Result<bool> {
+    tick_and_check_journal_gc_with(db, now_ms(), |route, etag| github_fetch(gh, route, etag))
 }
 
 /// Capture an HMAC-verified PR webhook and reconcile reopen evidence through the same
@@ -170,6 +175,14 @@ where
     F: FnMut(&str, Option<&str>) -> std::result::Result<HttpResponse, Failure>,
 {
     tick_with_filter(db, now, &mut fetch, None)
+}
+
+fn tick_and_check_journal_gc_with<F>(db: &Connection, now: i64, fetch: F) -> Result<bool>
+where
+    F: FnMut(&str, Option<&str>) -> std::result::Result<HttpResponse, Failure>,
+{
+    tick_with(db, now, fetch)?;
+    pr_notifications::event_journal_gc_has_more(db, now)
 }
 
 fn tick_with_pull_request<F>(
@@ -1366,7 +1379,7 @@ where
             report.record(outcome);
         }
     }
-    pr_notifications::retain_event_journal(db, now.saturating_mul(1000))?;
+    pr_notifications::retain_event_journal(db, now)?;
     crate::observability::emit(
         "poll.tick",
         if report.errors.is_empty() {
@@ -1624,7 +1637,7 @@ fn prune_inactive_timeline_page_cache(
     }
     {
         let mut statement = db.prepare(
-            "SELECT repo,pr FROM automatic_pr_pending_reopens WHERE timeline_scanned=0
+            "SELECT repo,pr FROM automatic_pr_pending_reopens
              UNION SELECT repo,pr FROM automatic_pr_event_journal
                WHERE kind='pull_request' AND event='pending_timeline_closed'",
         )?;
@@ -3301,6 +3314,29 @@ struct TimelineLifecycleScan {
     transferred_bytes: usize,
 }
 
+fn stage_timeline_pages(db: &Connection, pages: &mut Vec<TimelinePageUpdate>) -> Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    for page in pages.drain(..) {
+        tx.execute(
+            "INSERT INTO github_poll_state
+             (endpoint,page,etag,body,cursor,next_poll_ms,backoff_ms,calls)
+             VALUES(?1,?2,?3,?4,?5,0,?6,1)
+             ON CONFLICT(endpoint,page) DO UPDATE SET etag=excluded.etag,body=excluded.body,
+               cursor=excluded.cursor,error_category=NULL,calls=github_poll_state.calls+1",
+            params![
+                page.endpoint,
+                page.page as i64,
+                page.etag,
+                page.body,
+                page.link,
+                INTERVAL_MS
+            ],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn timeline_snapshot_identity(pull: &Value) -> Value {
     json!({
         "updated_at": pull["updated_at"],
@@ -3453,21 +3489,26 @@ fn apply_timeline_lifecycle_events(
         let at = pr_notifications::timestamp_second(&tx, &event.event_at)
             .map_err(|_| Failure::new("invalid_response"))?;
         let key = format!("pending-timeline-closed:{}", event.event_id);
-        tx.execute(
-            "INSERT OR IGNORE INTO automatic_pr_event_journal
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO automatic_pr_event_journal
                  (kind,repo,pr,event,event_key,event_at_sec,event_at,source)
                  VALUES('pull_request',?1,?2,'pending_timeline_closed',?3,?4,?5,?6)",
-            params![
-                repo.to_ascii_lowercase(),
-                pr,
-                key,
-                at,
-                event.event_at,
-                serde_json::to_string(&event.source)
-                    .map_err(|_| Failure::new("invalid_response"))?
-            ],
-        )
-        .map_err(|_| Failure::new("database"))?;
+                params![
+                    repo.to_ascii_lowercase(),
+                    pr,
+                    key,
+                    at,
+                    event.event_at,
+                    serde_json::to_string(&event.source)
+                        .map_err(|_| Failure::new("invalid_response"))?
+                ],
+            )
+            .map_err(|_| Failure::new("database"))?;
+        if inserted != 0 {
+            pr_notifications::note_event_journal_insert(&tx, tx.last_insert_rowid())
+                .map_err(|_| Failure::new("database"))?;
+        }
     }
     for event in &batch.events {
         let at = pr_notifications::timestamp_second(&tx, &event.event_at)
@@ -3615,11 +3656,17 @@ where
         page_link_route(&first, "last", &base).unwrap_or_else(|| first_page.clone());
     let mut page = first.clone();
     pages.push(first_cache);
+    if pages.len() == TIMELINE_CACHE_BATCH_SIZE {
+        stage_timeline_pages(db, &mut pages).map_err(|_| Failure::new("database"))?;
+    }
     if page_route != first_page {
         let fetched = fetch_timeline_page(db, fetch, &page_route, calls, true)?;
         page = fetched.0;
         transferred_bytes += fetched.2;
         pages.push(fetched.1);
+        if pages.len() == TIMELINE_CACHE_BATCH_SIZE {
+            stage_timeline_pages(db, &mut pages).map_err(|_| Failure::new("database"))?;
+        }
     }
     let mut lifecycle_events = Vec::new();
     loop {
@@ -3694,6 +3741,7 @@ where
             }
             lifecycle_events.sort_by(|left, right| left.event_at.cmp(&right.event_at));
             if !include_preceding_close || found_preceding_close {
+                stage_timeline_pages(db, &mut pages).map_err(|_| Failure::new("database"))?;
                 return Ok(TimelineLifecycleScan {
                     events: lifecycle_events,
                     pages,
@@ -3706,6 +3754,7 @@ where
                 lifecycle_events.push(close);
             }
             lifecycle_events.sort_by(|left, right| left.event_at.cmp(&right.event_at));
+            stage_timeline_pages(db, &mut pages).map_err(|_| Failure::new("database"))?;
             return Ok(TimelineLifecycleScan {
                 events: lifecycle_events,
                 pages,
@@ -3720,6 +3769,9 @@ where
         page = fetched.0;
         transferred_bytes += fetched.2;
         pages.push(fetched.1);
+        if pages.len() == TIMELINE_CACHE_BATCH_SIZE {
+            stage_timeline_pages(db, &mut pages).map_err(|_| Failure::new("database"))?;
+        }
     }
 }
 
@@ -3801,6 +3853,9 @@ where
         ),
         _ => return Err(response.failure()),
     };
+    if !serde_json::from_str::<Value>(&body).is_ok_and(|value| value.is_array()) {
+        return Err(Failure::new("invalid_response"));
+    }
     let mut hydrated = response;
     hydrated.status = 200;
     hydrated.body = body.as_bytes().to_vec();
@@ -7577,7 +7632,7 @@ mod tests {
         db.execute(
             "INSERT INTO automatic_pr_pending_reopens
              (repo,pr,source_kind,source_id,event_at_sec,event_at,source,timeline_scanned)
-             VALUES('owner/repo','8','webhook','pending-cache-test',10,'2099-01-01T00:00:10Z','{}',0)",
+             VALUES('owner/repo','8','webhook','pending-cache-test',10,'2099-01-01T00:00:10Z','{}',1)",
             [],
         )
         .unwrap();
@@ -7841,6 +7896,209 @@ mod tests {
         assert_eq!(reopens, 3);
         eprintln!(
             "timeline synthetic response-body bytes: initial={full_body_bytes}, unchanged={unchanged_bytes}, changed_page={changed_bytes}, appended_page={appended_bytes}; unchanged and changed-page scans each make 3 HTTP calls; page-growth scan makes 4"
+        );
+    }
+
+    #[test]
+    fn invalid_timeline_page_is_not_cached_at_batch_boundary() {
+        let db = db();
+        let calls = std::cell::Cell::new(0);
+        let page_count = TIMELINE_CACHE_BATCH_SIZE;
+        let result = fetch_reopened_timeline(
+            &db,
+            &mut |route, _| {
+                let page: usize = route.rsplit("page=").next().unwrap().parse().unwrap();
+                let mut response = response(json!([]), false);
+                response
+                    .headers
+                    .insert("etag".into(), "invalid-etag".into());
+                if page == 2 {
+                    response.body = b"not JSON".to_vec();
+                }
+                let link = if page == 1 {
+                    format!(
+                        "</repos/owner/repo/issues/7/timeline?per_page=100&page={page_count}>; rel=\"last\""
+                    )
+                } else {
+                    format!(
+                        "</repos/owner/repo/issues/7/timeline?per_page=100&page={}>; rel=\"prev\"",
+                        page - 1
+                    )
+                };
+                response.headers.insert("link".into(), link);
+                Ok(response)
+            },
+            "owner/repo",
+            "7",
+            0,
+            false,
+            &calls,
+        );
+        assert!(result.is_err());
+        let endpoint =
+            page_cache_endpoint("/repos/owner/repo/issues/7/timeline?per_page=100&page=2").unwrap();
+        assert!(state(&db, &endpoint, 2).unwrap().is_none());
+    }
+
+    #[test]
+    fn timeline_page_cache_is_staged_in_bounded_batches_without_skipping_pages() {
+        let db = db();
+        let calls = std::cell::Cell::new(0);
+        let page_count = TIMELINE_CACHE_BATCH_SIZE + 4;
+        let scan = fetch_reopened_timeline(
+            &db,
+            &mut |route, _| {
+                let page: usize = route
+                    .rsplit("page=")
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut response = response(json!([]), false);
+                let links = if page == 1 {
+                    format!("</repos/owner/repo/issues/7/timeline?per_page=100&page={page_count}>; rel=\"last\"")
+                } else {
+                    format!("</repos/owner/repo/issues/7/timeline?per_page=100&page={}>; rel=\"prev\"", page - 1)
+                };
+                response.headers.insert("link".into(), links);
+                Ok(response)
+            },
+            "owner/repo",
+            "7",
+            0,
+            false,
+            &calls,
+        )
+        .unwrap();
+
+        assert_eq!(calls.get(), page_count as u64 + 1);
+        assert!(scan.pages.len() < TIMELINE_CACHE_BATCH_SIZE);
+        let cached: i64 = db
+            .query_row(
+                "SELECT count(*) FROM github_poll_state WHERE page>0
+                 AND endpoint='/repos/owner/repo/issues/7/timeline?per_page=100'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cached, page_count as i64);
+    }
+
+    #[test]
+    fn timeline_journal_collection_uses_the_millisecond_poll_clock() {
+        let db = db();
+        pr_notifications::initialize(&db).unwrap();
+        crate::pr_observation::initialize(&db).unwrap();
+        let now = now_ms();
+        let at = "2099-01-01T00:00:00Z";
+        let second = pr_notifications::timestamp_second(&db, at).unwrap();
+        let source = json!({"pull_request":{"updated_at":at}}).to_string();
+        db.execute(
+            "INSERT INTO automatic_pr_notification_listeners
+             (kind,repo,pr,thread,registered_at_sec) VALUES('pull_request','owner/repo invalid','7','t',0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO automatic_pr_event_journal
+             (kind,repo,pr,event,event_key,event_at_sec,event_at,source)
+             VALUES('pull_request','owner/repo invalid','7','closed','e',?1,?2,?3)",
+            params![second, at, source],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO automatic_pr_notifications
+             (id,kind,repo,pr,thread,event,event_key,source,event_at_sec,event_at)
+             VALUES('n','pull_request','owner/repo invalid','7','t','closed','e',?1,?2,?3)",
+            params![source, second, at],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO pr_hook_pre_observations(observed_at_ms,expires_at_ms,state)
+             VALUES(?1,?2,'pending')",
+            params![now, now + 60_000],
+        )
+        .unwrap();
+
+        tick_with(&db, now, |_, _| panic!("no targets should be polled")).unwrap();
+        let remaining: i64 = db
+            .query_row(
+                "SELECT count(*) FROM automatic_pr_event_journal WHERE event_key='e'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            remaining, 1,
+            "unexpired observation retains its journal row"
+        );
+    }
+
+    #[test]
+    fn github_poll_runs_when_due_during_multi_batch_journal_collection() {
+        let db = db();
+        subscribe(&db, "git_ref", "topic/test", "updated");
+        pr_notifications::initialize(&db).unwrap();
+        let event_at = "2025-01-01T00:00:00Z";
+        let event_at_sec = pr_notifications::timestamp_second(&db, event_at).unwrap();
+        let row_count = 2 * pr_notifications::JOURNAL_GC_BATCH_SIZE + 1;
+        for index in 0..row_count {
+            db.execute(
+                "INSERT INTO automatic_pr_event_journal
+                 (kind,repo,pr,event,event_key,event_at_sec,event_at,source)
+                 VALUES('pull_request','owner/repo','7','pending_timeline_closed',?1,?2,?3,'{}')",
+                params![format!("gc-backlog-{index}"), event_at_sec, event_at],
+            )
+            .unwrap();
+        }
+
+        let mut network_calls = 0;
+        let due_response = |route: &str,
+                            _: Option<&str>,
+                            network_calls: &mut usize|
+         -> std::result::Result<HttpResponse, Failure> {
+            assert_eq!(route, "/repos/owner/repo/git/ref/heads/topic/test");
+            *network_calls += 1;
+            Ok(response(
+                json!({"ref":"refs/heads/topic/test","object":{"sha":"a".repeat(40)}}),
+                false,
+            ))
+        };
+
+        assert!(
+            tick_and_check_journal_gc_with(&db, 1, |route, etag| {
+                due_response(route, etag, &mut network_calls)
+            })
+            .unwrap()
+        );
+        assert_eq!(network_calls, 1);
+
+        assert!(
+            tick_and_check_journal_gc_with(&db, 2, |_, _| {
+                panic!("the Git ref poll is not due yet")
+            })
+            .unwrap()
+        );
+        assert_eq!(network_calls, 1);
+
+        assert!(
+            !tick_and_check_journal_gc_with(&db, INTERVAL_MS + 1, |route, etag| due_response(
+                route,
+                etag,
+                &mut network_calls
+            ),)
+            .unwrap()
+        );
+        assert_eq!(network_calls, 2, "the due poll ran exactly once");
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM automatic_pr_event_journal",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            row_count as i64,
+            "unconfirmed journal rows remain retained after all batches are scanned"
         );
     }
 

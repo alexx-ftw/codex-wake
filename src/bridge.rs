@@ -1070,6 +1070,51 @@ mod tests {
     }
 
     #[test]
+    fn connect_and_uninstall_preserve_unmarked_pr_state_with_foreign_trigger() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("state");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = parent.join("state.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE automatic_pr_event_journal_gc_state(value TEXT);
+             INSERT INTO automatic_pr_event_journal_gc_state VALUES('keep');
+             CREATE TRIGGER personal_trigger AFTER INSERT ON automatic_pr_event_journal_gc_state
+             BEGIN SELECT 1; END;",
+        )
+        .unwrap();
+        drop(db);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert!(connect(&path).is_err());
+        assert!(crate::uninstall::remove_external_database(&path).is_err());
+        let db = Connection::open(&path).unwrap();
+        let id: i32 = db
+            .pragma_query_value(None, "application_id", |row| row.get(0))
+            .unwrap();
+        assert_eq!(id, 0);
+        assert_eq!(
+            db.query_row(
+                "SELECT value FROM automatic_pr_event_journal_gc_state",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='personal_trigger'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    #[test]
     fn connect_does_not_adopt_unmarked_obligations_database() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("state");

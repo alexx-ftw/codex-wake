@@ -981,6 +981,7 @@ pub fn run_receiver(config: &Config) -> Result<()> {
         let poll_config = config.clone();
         thread::spawn(move || {
             let mut history_scans = std::collections::HashMap::new();
+            let mut journal_gc_pending = false;
             loop {
                 let result = (|| -> Result<()> {
                     let mut db = crate::bridge::connect(&poll_config.db)?;
@@ -988,7 +989,8 @@ pub fn run_receiver(config: &Config) -> Result<()> {
                     crate::rules::initialize(&db)?;
                     match source {
                         "github" => {
-                            crate::polling::tick(&db, &poll_config.gh)?;
+                            journal_gc_pending =
+                                crate::polling::tick_and_check_journal_gc(&db, &poll_config.gh)?;
                         }
                         "external" => {
                             crate::observers::tick(&db, &poll_config.codex)?;
@@ -1131,6 +1133,7 @@ pub fn run_receiver(config: &Config) -> Result<()> {
                     Ok(())
                 })();
                 if let Err(error) = result {
+                    journal_gc_pending = false;
                     crate::observability::emit(
                         "poll.cycle",
                         "error",
@@ -1140,11 +1143,15 @@ pub fn run_receiver(config: &Config) -> Result<()> {
                         1,
                     );
                 }
-                thread::sleep(Duration::from_secs(if source == "delivery" {
-                    5
+                if source == "github" && journal_gc_pending {
+                    thread::yield_now();
                 } else {
-                    1
-                }));
+                    thread::sleep(Duration::from_secs(if source == "delivery" {
+                        5
+                    } else {
+                        1
+                    }));
+                }
             }
         });
     }
