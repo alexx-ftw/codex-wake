@@ -197,6 +197,7 @@ where
     initialize(db)?;
     pr_notifications::initialize(db)?;
     let mut targets = targets(db, only_pr.is_none())?;
+    prune_inactive_timeline_page_cache(db, &targets.pull_requests)?;
     if let Some((repo, pr)) = only_pr {
         let target = targets
             .pull_requests
@@ -516,9 +517,10 @@ where
                         true,
                         &timeline_calls,
                     ) {
-                        Ok((events, _)) => {
+                        Ok(scan) => {
                             lifecycle_events.replace(Some(TimelineLifecycleBatch {
-                                events,
+                                events: scan.events,
+                                pages: scan.pages,
                                 snapshot: pull.clone(),
                                 canonical_generation: None,
                                 canonical_current: true,
@@ -1604,6 +1606,80 @@ struct Targets {
     deployments: BTreeSet<Resource>,
     refs: BTreeSet<Resource>,
     rule_prs: BTreeSet<Resource>,
+}
+
+/// Drop only full-page timeline payloads for PRs that no current poll target or
+/// unresolved lifecycle event can use. Page 0 contains the checkpoint/backoff
+/// state and is deliberately retained.
+fn prune_inactive_timeline_page_cache(
+    db: &Connection,
+    active_pull_requests: &BTreeSet<Resource>,
+) -> Result<usize> {
+    let mut retained = BTreeSet::new();
+    for resource in active_pull_requests {
+        retained.insert((
+            resource.repo.to_ascii_lowercase(),
+            resource.resource.clone(),
+        ));
+    }
+    {
+        let mut statement = db.prepare(
+            "SELECT repo,pr FROM automatic_pr_pending_reopens WHERE timeline_scanned=0
+             UNION SELECT repo,pr FROM automatic_pr_event_journal
+               WHERE kind='pull_request' AND event='pending_timeline_closed'",
+        )?;
+        for row in statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (repo, pr) = row?;
+            retained.insert((repo.to_ascii_lowercase(), pr));
+        }
+    }
+    let endpoints = {
+        let mut statement = db.prepare(
+            "SELECT DISTINCT endpoint FROM github_poll_state
+             WHERE page>0 AND (endpoint LIKE '/repos/%/issues/%/timeline'
+               OR endpoint LIKE '/repos/%/issues/%/timeline?%')",
+        )?;
+        statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut stale = Vec::new();
+    for endpoint in endpoints {
+        let Some(resource) = timeline_endpoint_resource(&endpoint) else {
+            continue;
+        };
+        if !retained.contains(&resource) {
+            stale.push(endpoint);
+        }
+    }
+    if stale.is_empty() {
+        return Ok(0);
+    }
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    let mut deleted = 0;
+    for endpoint in stale {
+        deleted += tx.execute(
+            "DELETE FROM github_poll_state WHERE endpoint=?1 AND page>0",
+            [&endpoint],
+        )?;
+    }
+    tx.commit()?;
+    Ok(deleted)
+}
+
+fn timeline_endpoint_resource(endpoint: &str) -> Option<(String, String)> {
+    let path = endpoint
+        .split_once('?')
+        .map_or(endpoint, |(path, _)| path)
+        .strip_prefix("/repos/")?
+        .strip_suffix("/timeline")?;
+    let (repo, pr) = path.rsplit_once("/issues/")?;
+    if !valid_repo(repo) || !positive_text(pr) {
+        return None;
+    }
+    Some((repo.to_ascii_lowercase(), pr.to_owned()))
 }
 
 fn targets(db: &Connection, include_waits: bool) -> Result<Targets> {
@@ -3200,6 +3276,7 @@ struct TimelineLifecycleEvent {
 
 struct TimelineLifecycleBatch {
     events: Vec<TimelineLifecycleEvent>,
+    pages: Vec<TimelinePageUpdate>,
     snapshot: Value,
     canonical_generation: Option<(String, i64)>,
     canonical_current: bool,
@@ -3207,6 +3284,21 @@ struct TimelineLifecycleBatch {
     route: String,
     calls: i64,
     pending_reopen_watermark: i64,
+}
+
+struct TimelinePageUpdate {
+    endpoint: String,
+    page: usize,
+    body: String,
+    etag: Option<String>,
+    link: Option<String>,
+}
+
+struct TimelineLifecycleScan {
+    events: Vec<TimelineLifecycleEvent>,
+    pages: Vec<TimelinePageUpdate>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    transferred_bytes: usize,
 }
 
 fn timeline_snapshot_identity(pull: &Value) -> Value {
@@ -3343,6 +3435,17 @@ fn apply_timeline_lifecycle_events(
         return Ok(0);
     }
     pr_notifications::initialize(&tx).map_err(|_| Failure::new("database"))?;
+    for page in &batch.pages {
+        tx.execute(
+            "INSERT INTO github_poll_state(endpoint,page,etag,body,cursor,has_next,next_poll_ms,backoff_ms,last_success_ms,calls)
+             VALUES(?1,?2,?3,?4,?5,0,?6,?7,?6,1)
+             ON CONFLICT(endpoint,page) DO UPDATE SET etag=excluded.etag,body=excluded.body,
+               cursor=excluded.cursor,next_poll_ms=excluded.next_poll_ms,last_success_ms=excluded.last_success_ms,
+               error_category=NULL,calls=github_poll_state.calls+1",
+            params![page.endpoint,page.page as i64,page.etag,page.body,page.link,now,INTERVAL_MS],
+        )
+        .map_err(|_| Failure::new("database"))?;
+    }
     let mut accepted = 0;
     // Stage all close identities before classification, so equal-second closes
     // remain ambiguous even when they occur later in the same batch.
@@ -3496,24 +3599,27 @@ fn fetch_reopened_timeline<F>(
     floor_sec: i64,
     include_preceding_close: bool,
     calls: &std::cell::Cell<u64>,
-) -> std::result::Result<(Vec<TimelineLifecycleEvent>, u64), Failure>
+) -> std::result::Result<TimelineLifecycleScan, Failure>
 where
     F: FnMut(&str, Option<&str>) -> std::result::Result<HttpResponse, Failure>,
 {
+    initialize(db).map_err(|_| Failure::new("database"))?;
     let first_page = format!("/repos/{repo}/issues/{number}/timeline?per_page=100&page=1");
-    calls.set(calls.get().saturating_add(1));
-    let first = fetch(&first_page, None)?;
-    if first.status != 200 {
-        return Err(first.failure());
-    }
-    let mut page_route = page_link_route(&first, "last").unwrap_or_else(|| first_page.clone());
-    let mut page = first;
+    let base = base_route(repo, number);
+    let mut pages = Vec::new();
+    let mut transferred_bytes = 0;
+    // Keep page 1 unconditional so its `last` link reveals newly added pages.
+    let (first, first_cache, bytes) = fetch_timeline_page(db, fetch, &first_page, calls, false)?;
+    transferred_bytes += bytes;
+    let mut page_route =
+        page_link_route(&first, "last", &base).unwrap_or_else(|| first_page.clone());
+    let mut page = first.clone();
+    pages.push(first_cache);
     if page_route != first_page {
-        calls.set(calls.get().saturating_add(1));
-        page = fetch(&page_route, None)?;
-        if page.status != 200 {
-            return Err(page.failure());
-        }
+        let fetched = fetch_timeline_page(db, fetch, &page_route, calls, true)?;
+        page = fetched.0;
+        transferred_bytes += fetched.2;
+        pages.push(fetched.1);
     }
     let mut lifecycle_events = Vec::new();
     loop {
@@ -3588,26 +3694,134 @@ where
             }
             lifecycle_events.sort_by(|left, right| left.event_at.cmp(&right.event_at));
             if !include_preceding_close || found_preceding_close {
-                return Ok((lifecycle_events, calls.get()));
+                return Ok(TimelineLifecycleScan {
+                    events: lifecycle_events,
+                    pages,
+                    transferred_bytes,
+                });
             }
         }
-        let Some(previous) = page_link_route(&page, "prev") else {
+        let Some(previous) = page_link_route(&page, "prev", &base) else {
             if let Some(close) = preceding_close.take() {
                 lifecycle_events.push(close);
             }
             lifecycle_events.sort_by(|left, right| left.event_at.cmp(&right.event_at));
-            return Ok((lifecycle_events, calls.get()));
+            return Ok(TimelineLifecycleScan {
+                events: lifecycle_events,
+                pages,
+                transferred_bytes,
+            });
         };
         if previous == page_route {
             return Err(Failure::new("invalid_response"));
         }
         page_route = previous;
-        calls.set(calls.get().saturating_add(1));
-        page = fetch(&page_route, None)?;
-        if page.status != 200 {
-            return Err(page.failure());
-        }
+        let fetched = fetch_timeline_page(db, fetch, &page_route, calls, true)?;
+        page = fetched.0;
+        transferred_bytes += fetched.2;
+        pages.push(fetched.1);
     }
+}
+
+fn base_route(repo: &str, number: &str) -> String {
+    format!("/repos/{repo}/issues/{number}/timeline")
+}
+
+fn page_cache_endpoint(route: &str) -> Option<String> {
+    let (path, query) = route.split_once('?')?;
+    let mut stable = query
+        .split('&')
+        .filter(|parameter| !parameter.starts_with("page="))
+        .collect::<Vec<_>>();
+    stable.sort_unstable();
+    Some(if stable.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{}", stable.join("&"))
+    })
+}
+
+fn fetch_timeline_page<F>(
+    db: &Connection,
+    fetch: &mut F,
+    route: &str,
+    calls: &std::cell::Cell<u64>,
+    conditional: bool,
+) -> std::result::Result<(HttpResponse, TimelinePageUpdate, usize), Failure>
+where
+    F: FnMut(&str, Option<&str>) -> std::result::Result<HttpResponse, Failure>,
+{
+    let page_values = route
+        .split_once('?')
+        .map(|(_, query)| {
+            query
+                .split('&')
+                .filter_map(|part| part.strip_prefix("page="))
+                .collect::<Vec<_>>()
+        })
+        .ok_or_else(|| Failure::new("invalid_response"))?;
+    let [page_value] = page_values.as_slice() else {
+        return Err(Failure::new("invalid_response"));
+    };
+    let page = page_value
+        .parse::<usize>()
+        .ok()
+        .filter(|page| *page > 0)
+        .ok_or_else(|| Failure::new("invalid_response"))?;
+    let cache_endpoint =
+        page_cache_endpoint(route).ok_or_else(|| Failure::new("invalid_response"))?;
+    let cached = state(db, &cache_endpoint, page).map_err(|_| Failure::new("database"))?;
+    calls.set(calls.get().saturating_add(1));
+    let etag = if conditional {
+        cached.as_ref().and_then(|saved| saved.etag.as_deref())
+    } else {
+        None
+    };
+    let response = fetch(route, etag)?;
+    let transferred_bytes = response.body.len();
+    let (body, link, etag) = match response.status {
+        200 => {
+            let body = String::from_utf8(response.body.clone())
+                .map_err(|_| Failure::new("invalid_response"))?;
+            (body, response.headers.get("link").cloned(), response.etag())
+        }
+        304 => (
+            cached
+                .as_ref()
+                .and_then(|saved| saved.body.clone())
+                .ok_or_else(|| Failure::new("cache_miss"))?,
+            response
+                .headers
+                .get("link")
+                .cloned()
+                .or_else(|| cached.as_ref().and_then(|saved| saved.cursor.clone())),
+            response
+                .etag()
+                .or_else(|| cached.as_ref().and_then(|s| s.etag.clone())),
+        ),
+        _ => return Err(response.failure()),
+    };
+    let mut hydrated = response;
+    hydrated.status = 200;
+    hydrated.body = body.as_bytes().to_vec();
+    if let Some(link) = link.clone() {
+        hydrated.headers.insert("link".into(), link);
+    }
+    Ok((
+        HttpResponse {
+            status: hydrated.status,
+            headers: hydrated.headers,
+            body: hydrated.body,
+        },
+        TimelinePageUpdate {
+            endpoint: cache_endpoint,
+            page,
+            body,
+            etag,
+            link,
+        },
+        transferred_bytes,
+    ))
 }
 
 fn timeline_event_timestamp(event: &Value) -> Option<&str> {
@@ -3713,8 +3927,11 @@ where
     if first.status != 200 {
         return Err(first.failure());
     }
-    let last = page_link_route(&first, "last");
-    let reverse = last.is_some() || page_link_route(&first, "next").is_none();
+    let endpoint = first_route
+        .split_once('?')
+        .map_or(first_route.as_str(), |(path, _)| path);
+    let last = page_link_route(&first, "last", endpoint);
+    let reverse = last.is_some() || page_link_route(&first, "next", endpoint).is_none();
     let mut route = last.unwrap_or_else(|| first_route.clone());
     let mut visited = BTreeSet::from([route.clone()]);
     let mut page = first;
@@ -3793,7 +4010,7 @@ where
             break;
         }
         let relation = if reverse { "prev" } else { "next" };
-        let Some(next) = page_link_route(&page, relation) else {
+        let Some(next) = page_link_route(&page, relation, endpoint) else {
             break;
         };
         if !visited.insert(next.clone()) {
@@ -3812,7 +4029,7 @@ where
         .collect())
 }
 
-fn page_link_route(response: &HttpResponse, relation: &str) -> Option<String> {
+fn page_link_route(response: &HttpResponse, relation: &str, endpoint: &str) -> Option<String> {
     let link = response.headers.get("link")?;
     let page = link.split(',').find(|part| {
         part.to_ascii_lowercase()
@@ -3823,7 +4040,9 @@ fn page_link_route(response: &HttpResponse, relation: &str) -> Option<String> {
         .strip_prefix("https://api.github.com")
         .or_else(|| url.strip_prefix("http://api.github.com"))
         .or_else(|| url.starts_with('/').then_some(url))?;
-    (route.starts_with("/repos/") || route.starts_with("/repositories/")).then(|| route.to_owned())
+    let route_path = route.split_once('?').map_or(route, |(path, _)| path);
+    let endpoint_path = endpoint.split_once('?').map_or(endpoint, |(path, _)| path);
+    (route.starts_with('/') && route_path == endpoint_path).then(|| route.to_owned())
 }
 
 fn github_fetch(
@@ -4277,6 +4496,79 @@ mod tests {
 
     type Fetch<'a> =
         dyn FnMut(&str, Option<&str>) -> std::result::Result<HttpResponse, Failure> + 'a;
+
+    #[test]
+    fn pagination_links_must_match_the_original_github_endpoint() {
+        let endpoint = "/repos/owner/repo/issues/7/timeline";
+        let response_with_link = |url: &str| HttpResponse {
+            status: 200,
+            headers: BTreeMap::from([("link".into(), format!("<{url}>; rel=\"next\""))]),
+            body: vec![],
+        };
+
+        assert_eq!(
+            page_link_route(
+                &response_with_link(
+                    "https://api.github.com/repos/owner/repo/issues/7/timeline?per_page=100&page=2"
+                ),
+                "next",
+                endpoint,
+            ),
+            Some("/repos/owner/repo/issues/7/timeline?per_page=100&page=2".into()),
+        );
+        assert_eq!(
+            page_link_route(
+                &response_with_link("/repos/owner/repo/issues/7/timeline?page=2&per_page=100"),
+                "next",
+                endpoint,
+            ),
+            Some("/repos/owner/repo/issues/7/timeline?page=2&per_page=100".into()),
+        );
+        assert_eq!(
+            page_link_route(
+                &response_with_link(
+                    "https://api.github.com/repos/attacker/repo/issues/7/timeline?page=2"
+                ),
+                "next",
+                endpoint,
+            ),
+            None,
+        );
+        assert_eq!(
+            page_cache_endpoint("/repos/owner/repo/issues/7/timeline?page=2&per_page=50&since=abc"),
+            Some("/repos/owner/repo/issues/7/timeline?per_page=50&since=abc".into()),
+        );
+    }
+
+    #[test]
+    fn reopened_timeline_ignores_cross_endpoint_pagination_links() {
+        let db = Connection::open_in_memory().unwrap();
+        let first_page = "/repos/owner/repo/issues/7/timeline?per_page=100&page=1";
+        let mut requested = Vec::new();
+        let calls = std::cell::Cell::new(0);
+        let scan = fetch_reopened_timeline(
+            &db,
+            &mut |route, _| {
+                requested.push(route.to_owned());
+                let mut response = response(json!([]), false);
+                response.headers.insert(
+                    "link".into(),
+                    "<https://api.github.com/repos/attacker/repo/issues/7/timeline?per_page=100&page=9>; rel=\"last\"".into(),
+                );
+                Ok(response)
+            },
+            "owner/repo",
+            "7",
+            i64::MAX,
+            false,
+            &calls,
+        )
+        .unwrap();
+
+        assert_eq!(requested, vec![first_page]);
+        assert_eq!(calls.get(), 1);
+        assert!(scan.events.is_empty());
+    }
 
     #[test]
     fn failed_poll_save_does_not_replay_an_uncertain_wait_delivery() {
@@ -5602,7 +5894,7 @@ mod tests {
         let floor = pr_notifications::timestamp_second(&db, "2099-01-01T00:00:00Z").unwrap();
         let calls = std::cell::Cell::new(0);
         let mut requested = Vec::new();
-        let (events, _) = fetch_reopened_timeline(
+        let scan = fetch_reopened_timeline(
             &db,
             &mut |route, _| {
                 requested.push(route.to_owned());
@@ -5638,8 +5930,12 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(events.len(), 2);
-        let mut event_ids: Vec<_> = events.iter().map(|event| event.event_id.as_str()).collect();
+        assert_eq!(scan.events.len(), 2);
+        let mut event_ids: Vec<_> = scan
+            .events
+            .iter()
+            .map(|event| event.event_id.as_str())
+            .collect();
         event_ids.sort_unstable();
         assert_eq!(event_ids, ["7001", "7002"]);
         assert_eq!(
@@ -5660,7 +5956,7 @@ mod tests {
         let floor = pr_notifications::timestamp_second(&db, "2099-01-01T00:00:00Z").unwrap();
         let calls = std::cell::Cell::new(0);
         let mut requested = Vec::new();
-        let (events, _) = fetch_reopened_timeline(
+        let scan = fetch_reopened_timeline(
             &db,
             &mut |route, _| {
                 requested.push(route.to_owned());
@@ -5691,8 +5987,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event_id, "7001");
+        assert_eq!(scan.events.len(), 1);
+        assert_eq!(scan.events[0].event_id, "7001");
         assert_eq!(requested, vec![first_page.to_owned(), last_page.to_owned()]);
     }
 
@@ -5703,7 +5999,7 @@ mod tests {
         let last_page = "/repos/owner/repo/issues/7/timeline?per_page=100&page=2";
         let floor = pr_notifications::timestamp_second(&db, "2099-01-01T00:00:00Z").unwrap();
         let calls = std::cell::Cell::new(0);
-        let (events, _) = fetch_reopened_timeline(
+        let scan = fetch_reopened_timeline(
             &db,
             &mut |route, _| {
                 let (body, link) = match route {
@@ -5732,9 +6028,9 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].event, "closed");
-        assert_eq!(events[1].event, "reopened");
+        assert_eq!(scan.events.len(), 2);
+        assert_eq!(scan.events[0].event, "closed");
+        assert_eq!(scan.events[1].event, "reopened");
     }
 
     #[test]
@@ -6192,6 +6488,7 @@ mod tests {
             let make_batch = |snapshot, events| TimelineLifecycleBatch {
                 snapshot,
                 events,
+                pages: Vec::new(),
                 canonical_generation: None,
                 canonical_current: true,
                 updated_at: final_close.into(),
@@ -6276,6 +6573,7 @@ mod tests {
                 source: json!({"action":"closed","number":7,"repository":{"full_name":"owner/repo"},
                     "pull_request":{"number":7,"closed_at":c1,"merged":false}}),
             }],
+            pages: Vec::new(),
             snapshot: json!({"state":"closed","merged":false,"closed_at":c2,"number":7}),
             canonical_generation: None,
             canonical_current: true,
@@ -6318,6 +6616,7 @@ mod tests {
             .collect();
         let batch = TimelineLifecycleBatch {
             events,
+            pages: Vec::new(),
             snapshot: json!({"state":"closed","merged":true,"closed_at":at}),
             canonical_generation: None,
             canonical_current: true,
@@ -6358,6 +6657,7 @@ mod tests {
                 event(2, "reopened", "2099-01-01T00:00:20Z"),
                 event(3, "closed", merge_at),
             ],
+            pages: Vec::new(),
             snapshot: json!({"state":"closed","merged":true,"closed_at":merge_at,"merged_at":merge_at}),
             canonical_generation: None,
             canonical_current: true,
@@ -6430,6 +6730,7 @@ mod tests {
                 event_id: "1".into(),
                 source: json!({}),
             }],
+            pages: Vec::new(),
             snapshot: old,
             canonical_generation: Some(("__automatic_pr_changes__/owner/repo/7".into(), 0)),
             canonical_current: true,
@@ -6489,6 +6790,7 @@ mod tests {
         db.execute("INSERT INTO github_poll_generation(endpoint,generation) VALUES('__automatic_pr_changes__/owner/repo/7',2)", []).unwrap();
         let stale = TimelineLifecycleBatch {
             events: vec![],
+            pages: Vec::new(),
             snapshot: json!({"state":"open"}),
             canonical_generation: Some(("__automatic_pr_changes__/owner/repo/7".into(), 1)),
             canonical_current: true,
@@ -7179,6 +7481,367 @@ mod tests {
         })
         .unwrap();
         assert_eq!(second["errors"], json!({}), "{second}");
+    }
+
+    #[test]
+    fn timeline_page_etags_reuse_304_pages_and_refresh_a_changed_page() {
+        let db = db();
+        let first_page = "/repos/owner/repo/issues/7/timeline?per_page=100&page=1";
+        let last_page = "/repos/owner/repo/issues/7/timeline?per_page=100&page=2";
+        let new_last_page = "/repos/owner/repo/issues/7/timeline?per_page=100&page=3";
+        let first_link = format!("<{last_page}>; rel=\"next\", <{last_page}>; rel=\"last\"");
+        let expanded_link = format!("<{last_page}>; rel=\"next\", <{new_last_page}>; rel=\"last\"");
+        let previous_link = format!("<{first_page}>; rel=\"prev\"");
+        let new_last_previous_link = format!("<{last_page}>; rel=\"prev\"");
+        let floor = pr_notifications::timestamp_second(&db, "2099-01-01T00:00:00Z").unwrap();
+        let close = json!({"id":8100,"event":"closed","created_at":"2099-01-01T00:00:10Z"});
+        let reopen = json!({"id":8101,"event":"reopened","created_at":"2099-01-01T00:00:20Z"});
+        let late_close = json!({"id":8102,"event":"closed","created_at":"2099-01-01T00:00:25Z"});
+        let late_reopen = json!({"id":8103,"event":"reopened","created_at":"2099-01-01T00:00:30Z"});
+        let calls = std::cell::Cell::new(0);
+        let apply_scan = |scan: TimelineLifecycleScan, now| {
+            let batch = TimelineLifecycleBatch {
+                events: scan.events,
+                pages: scan.pages,
+                snapshot: json!({"state":"open","merged":false,"number":7}),
+                canonical_generation: None,
+                canonical_current: true,
+                updated_at: "2099-01-01T00:00:30Z".into(),
+                route: "/repos/owner/repo/issues/7/timeline".into(),
+                calls: calls.get() as i64,
+                pending_reopen_watermark: 0,
+            };
+            apply_timeline_lifecycle_events(&db, "owner/repo", "7", &batch, now).unwrap();
+        };
+
+        let initial_body = json!([close.clone(), reopen.clone()]);
+        let initial = fetch_reopened_timeline(
+            &db,
+            &mut |route, etag| {
+                assert_eq!(etag, None);
+                match route {
+                    route if route == first_page => {
+                        let mut response = response(json!([]), false);
+                        response
+                            .headers
+                            .insert("etag".into(), "\"page1-v1\"".into());
+                        response.headers.insert("link".into(), first_link.clone());
+                        Ok(response)
+                    }
+                    route if route == last_page => {
+                        let mut response = response(initial_body.clone(), false);
+                        response
+                            .headers
+                            .insert("etag".into(), "\"page2-v1\"".into());
+                        response
+                            .headers
+                            .insert("link".into(), previous_link.clone());
+                        Ok(response)
+                    }
+                    _ => panic!("unexpected timeline route {route}"),
+                }
+            },
+            "owner/repo",
+            "7",
+            floor,
+            false,
+            &calls,
+        )
+        .unwrap();
+        assert_eq!(
+            calls.get(),
+            3,
+            "the first page is read for last and prev links"
+        );
+        let full_body_bytes = initial.transferred_bytes;
+        assert!(full_body_bytes > 0);
+        apply_scan(initial, 1);
+
+        let orphan_route = "/repos/owner/repo/issues/99/timeline";
+        let orphan_body = "x".repeat(16 * 1024);
+        for page in [1, 2] {
+            db.execute(
+                "INSERT INTO github_poll_state(endpoint,page,etag,body,cursor,next_poll_ms,backoff_ms,calls)
+                 VALUES(?1,?2,?3,?4,?5,0,60000,1)",
+                params![orphan_route,page,format!("\"orphan-{page}\""),orphan_body,first_link],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO github_poll_state(endpoint,page,cursor,next_poll_ms,backoff_ms,calls)
+             VALUES(?1,0,'checkpoint',0,60000,1)",
+            [orphan_route],
+        )
+        .unwrap();
+        let pending_route = "/repos/owner/repo/issues/8/timeline";
+        db.execute(
+            "INSERT INTO automatic_pr_pending_reopens
+             (repo,pr,source_kind,source_id,event_at_sec,event_at,source,timeline_scanned)
+             VALUES('owner/repo','8','webhook','pending-cache-test',10,'2099-01-01T00:00:10Z','{}',0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO github_poll_state(endpoint,page,etag,body,cursor,next_poll_ms,backoff_ms,calls)
+             VALUES(?1,1,'\"pending\"','pending lifecycle page','<prev>; rel=\"prev\"',0,60000,1)",
+            [pending_route],
+        )
+        .unwrap();
+        let cached_bytes = |db: &Connection| {
+            db.query_row(
+                "SELECT COALESCE(SUM(length(COALESCE(body,''))+length(COALESCE(etag,''))+length(COALESCE(cursor,''))),0)
+                 FROM github_poll_state WHERE page>0 AND endpoint LIKE '/repos/%/issues/%/timeline'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let before_prune_bytes = cached_bytes(&db);
+        let deleted_pages = prune_inactive_timeline_page_cache(
+            &db,
+            &BTreeSet::from([Resource {
+                repo: "owner/repo".into(),
+                resource: "7".into(),
+            }]),
+        )
+        .unwrap();
+        let after_prune_bytes = cached_bytes(&db);
+        assert_eq!(deleted_pages, 2);
+        assert_eq!(
+            before_prune_bytes - after_prune_bytes,
+            2 * (orphan_body.len() + "\"orphan-1\"".len() + first_link.len()) as i64,
+            "only the unused PR page payloads are freed"
+        );
+        let active_pages: i64 = db
+            .query_row(
+                "SELECT count(*) FROM github_poll_state WHERE endpoint=?1 AND page>0",
+                ["/repos/owner/repo/issues/7/timeline?per_page=100"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let pending_pages: i64 = db
+            .query_row(
+                "SELECT count(*) FROM github_poll_state WHERE endpoint=?1 AND page>0",
+                [pending_route],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_pages, 2, "active page ETags and bodies stay cached");
+        assert_eq!(pending_pages, 1, "unreconciled reopen keeps its page cache");
+        let orphan_checkpoint: i64 = db
+            .query_row(
+                "SELECT count(*) FROM github_poll_state WHERE endpoint=?1 AND page=0 AND cursor='checkpoint'",
+                [orphan_route],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_checkpoint, 1, "page-0 checkpoint state is preserved");
+        eprintln!(
+            "timeline cache cleanup logical payload bytes: before={before_prune_bytes}, after={after_prune_bytes}, freed={}",
+            before_prune_bytes - after_prune_bytes
+        );
+
+        calls.set(0);
+        let unchanged = fetch_reopened_timeline(
+            &db,
+            &mut |route, etag| match route {
+                route if route == first_page && etag.is_none() => {
+                    let mut response = response(json!([]), false);
+                    response
+                        .headers
+                        .insert("etag".into(), "\"page1-v1\"".into());
+                    response.headers.insert("link".into(), first_link.clone());
+                    Ok(response)
+                }
+                route if route == last_page => {
+                    assert_eq!(etag, Some("\"page2-v1\""));
+                    Ok(HttpResponse {
+                        status: 304,
+                        headers: BTreeMap::from([("etag".into(), "\"page2-v1\"".into())]),
+                        body: vec![],
+                    })
+                }
+                route if route == first_page => {
+                    assert_eq!(etag, Some("\"page1-v1\""));
+                    Ok(HttpResponse {
+                        status: 304,
+                        headers: BTreeMap::new(),
+                        body: vec![],
+                    })
+                }
+                _ => panic!("unexpected timeline route {route}"),
+            },
+            "owner/repo",
+            "7",
+            floor,
+            false,
+            &calls,
+        )
+        .unwrap();
+        assert_eq!(
+            calls.get(),
+            3,
+            "304 still requires fetching every page in the scan"
+        );
+        assert_eq!(
+            unchanged.transferred_bytes, 2,
+            "fresh first-page Link is needed to discover the current last page"
+        );
+        assert_eq!(
+            unchanged.events.len(),
+            2,
+            "cached bodies still feed lifecycle reconciliation"
+        );
+        let unchanged_bytes = unchanged.transferred_bytes;
+        assert!(unchanged_bytes < full_body_bytes);
+        apply_scan(unchanged, 2);
+
+        calls.set(0);
+        let updated_body = json!([close, reopen, late_close, late_reopen]);
+        let changed = fetch_reopened_timeline(
+            &db,
+            &mut |route, etag| match route {
+                route if route == first_page => {
+                    if etag.is_none() {
+                        let mut response = response(json!([]), false);
+                        response
+                            .headers
+                            .insert("etag".into(), "\"page1-v1\"".into());
+                        response.headers.insert("link".into(), first_link.clone());
+                        Ok(response)
+                    } else {
+                        assert_eq!(etag, Some("\"page1-v1\""));
+                        Ok(HttpResponse {
+                            status: 304,
+                            headers: BTreeMap::new(),
+                            body: vec![],
+                        })
+                    }
+                }
+                route if route == last_page => {
+                    assert_eq!(etag, Some("\"page2-v1\""));
+                    let mut response = response(updated_body.clone(), false);
+                    response
+                        .headers
+                        .insert("etag".into(), "\"page2-v2\"".into());
+                    response
+                        .headers
+                        .insert("link".into(), previous_link.clone());
+                    Ok(response)
+                }
+                _ => panic!("unexpected timeline route {route}"),
+            },
+            "owner/repo",
+            "7",
+            floor,
+            false,
+            &calls,
+        )
+        .unwrap();
+        assert_eq!(calls.get(), 3);
+        assert_eq!(
+            changed.transferred_bytes,
+            2 + serde_json::to_vec(&updated_body).unwrap().len(),
+            "the changed page and the unconditional page-1 link refresh are transferred"
+        );
+        assert_eq!(
+            changed
+                .events
+                .iter()
+                .filter(|event| event.event == "reopened")
+                .count(),
+            2
+        );
+        assert!(changed.events.iter().any(|event| event.event_id == "8103"));
+        let changed_bytes = changed.transferred_bytes;
+        apply_scan(changed, 3);
+        let persisted_late_reopen: i64 = db
+            .query_row(
+                "SELECT count(*) FROM automatic_pr_event_journal
+                 WHERE kind='pull_request' AND repo='owner/repo' AND pr='7' AND event='reopened'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(persisted_late_reopen, 2);
+        calls.set(0);
+        let later_body = json!([
+            {"id":8104,"event":"closed","created_at":"2099-01-01T00:00:40Z"},
+            {"id":8105,"event":"reopened","created_at":"2099-01-01T00:00:50Z"}
+        ]);
+        let appended = fetch_reopened_timeline(
+            &db,
+            &mut |route, etag| match route {
+                route if route == first_page && etag.is_none() => {
+                    let mut response = response(json!([]), false);
+                    response
+                        .headers
+                        .insert("etag".into(), "\"page1-v1\"".into());
+                    response
+                        .headers
+                        .insert("link".into(), expanded_link.clone());
+                    Ok(response)
+                }
+                route if route == new_last_page => {
+                    assert_eq!(etag, None, "the newly linked page has no saved validator");
+                    let mut response = response(later_body.clone(), false);
+                    response
+                        .headers
+                        .insert("etag".into(), "\"page3-v1\"".into());
+                    response
+                        .headers
+                        .insert("link".into(), new_last_previous_link.clone());
+                    Ok(response)
+                }
+                route if route == last_page => {
+                    assert_eq!(etag, Some("\"page2-v2\""));
+                    Ok(HttpResponse {
+                        status: 304,
+                        headers: BTreeMap::new(),
+                        body: vec![],
+                    })
+                }
+                route if route == first_page => {
+                    assert_eq!(etag, Some("\"page1-v1\""));
+                    Ok(HttpResponse {
+                        status: 304,
+                        headers: BTreeMap::new(),
+                        body: vec![],
+                    })
+                }
+                _ => panic!("unexpected timeline route {route}"),
+            },
+            "owner/repo",
+            "7",
+            floor,
+            false,
+            &calls,
+        )
+        .unwrap();
+        assert_eq!(
+            calls.get(),
+            4,
+            "the fresh last link adds page 3; prior pages still receive conditional requests"
+        );
+        assert!(appended.events.iter().any(|event| event.event_id == "8105"));
+        assert_eq!(
+            appended.transferred_bytes,
+            2 + serde_json::to_vec(&later_body).unwrap().len()
+        );
+        let appended_bytes = appended.transferred_bytes;
+        apply_scan(appended, 4);
+        let reopens: i64 = db
+            .query_row(
+                "SELECT count(*) FROM automatic_pr_event_journal
+                 WHERE kind='pull_request' AND repo='owner/repo' AND pr='7' AND event='reopened'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reopens, 3);
+        eprintln!(
+            "timeline synthetic response-body bytes: initial={full_body_bytes}, unchanged={unchanged_bytes}, changed_page={changed_bytes}, appended_page={appended_bytes}; unchanged and changed-page scans each make 3 HTTP calls; page-growth scan makes 4"
+        );
     }
 
     #[test]

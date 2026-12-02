@@ -4046,7 +4046,7 @@ esac
             true,
         )
         .unwrap_err();
-        assert!(error.to_string().contains("gh exit"));
+        assert!(error.to_string().contains("gh exit"), "{error:#}");
         assert!(!error.to_string().contains("cleanup uncertain"));
         assert!(
             !error

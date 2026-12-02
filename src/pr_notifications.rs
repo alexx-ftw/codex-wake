@@ -2910,6 +2910,7 @@ mod tests {
                 event(2, "reopened", "2099-01-01T00:00:20Z"),
                 event(3, "closed", c2),
             ],
+            pages: Vec::new(),
             snapshot: json!({"number":7,"state":"closed","merged":false,"closed_at":c2}),
             canonical_generation: None,
             canonical_current: true,
