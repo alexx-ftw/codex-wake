@@ -15,6 +15,7 @@ const OWN_INDEXES: &[&str] = &[
     "CREATE INDEX condition_groups_ready ON condition_groups(state,created,id)",
     "CREATE INDEX condition_members_matched_event ON condition_members(matched_event_key) WHERE matched_event_key IS NOT NULL",
     "CREATE INDEX condition_members_waiting ON condition_members(kind,repo,resource,event,outcome) WHERE matched=0",
+    "CREATE INDEX automatic_pr_notifications_event_time ON automatic_pr_notifications(kind,repo,pr,event,event_at_sec)",
     "CREATE INDEX delivery_evidence_pending ON delivery_evidence(identity_verified,coverage_state,target_thread)",
     "CREATE INDEX native_condition_observers_due ON native_condition_observers(next_poll_ms)",
     "CREATE INDEX native_observers_due ON native_observers(next_poll_ms)",
@@ -28,6 +29,7 @@ const OWN_INDEXES: &[&str] = &[
     "CREATE INDEX pr_ci_delivery_queue ON pr_ci_deliveries(state,id)",
     "CREATE INDEX pr_ci_delivery_retry_due ON pr_ci_delivery_retry_after(available_at_ms,delivery_id)",
     "CREATE INDEX pr_ci_due ON pr_ci_trackers(active,next_poll_ms)",
+    "CREATE INDEX pr_hook_active_pre_expiry ON pr_hook_pre_observations(expires_at_ms) WHERE state IN ('pending','ambiguous')",
     "CREATE INDEX pr_hook_candidate_state ON pr_hook_candidates(state, updated_at_ms)",
     "CREATE UNIQUE INDEX pr_hook_pre_call_identity ON pr_hook_pre_observations(session_id, turn_id, tool_use_id) WHERE session_id IS NOT NULL AND turn_id IS NOT NULL AND tool_use_id IS NOT NULL",
     "CREATE INDEX subscriptions_expiry_due ON subscriptions(state,expires_at_ms) WHERE expires_at_ms IS NOT NULL",
@@ -54,7 +56,7 @@ pub fn validate_external_database(path: &Path) -> Result<()> {
     let db =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let id: i32 = db.pragma_query_value(None, "application_id", |row| row.get(0))?;
-    let unrelated: i64 = db.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('waits','subscriptions','rules','rule_deliveries','automatic_pr_rules','automatic_pr_notification_listeners','automatic_pr_notifications','automatic_pr_lifecycle','automatic_pr_pending_reopens','automatic_pr_closed_cycles','automatic_pr_event_journal','pr_ci_trackers','pr_ci_runs','pr_ci_deliveries','pr_ci_auto_closed_trackers','pr_ci_reopen_events','pr_ci_pr_observations','pr_ci_tracker_generations','pr_ci_delivery_retry_after','pr_ci_schema_migrations','pr_ci_cleanup_uncertainties','pr_hook_pre_observations','pr_hook_candidates','github_poll_state','github_poll_generation','observers','native_observers','native_condition_observers','native_wake_recovery','steers','obligations','obligation_reviews','obligation_review_events','obligation_transfers','validation_evidence','validation_scope_links','result_reports','circular_waits','circular_notices','coordinators','coordinator_alerts','coordinator_hook_events','dependency_notice_uncertainties','delivery_evidence','user_message_observations','condition_groups','condition_members','condition_completions','condition_publications','condition_pending_events','condition_publication_collisions','condition_identity_candidates','condition_alerts')", [], |row| row.get(0))?;
+    let unrelated: i64 = db.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('waits','subscriptions','rules','rule_deliveries','automatic_pr_rules','automatic_pr_notification_listeners','automatic_pr_notifications','automatic_pr_lifecycle','automatic_pr_pending_reopens','automatic_pr_closed_cycles','automatic_pr_event_journal','automatic_pr_event_journal_gc_state','pr_ci_trackers','pr_ci_runs','pr_ci_deliveries','pr_ci_auto_closed_trackers','pr_ci_reopen_events','pr_ci_pr_observations','pr_ci_tracker_generations','pr_ci_delivery_retry_after','pr_ci_schema_migrations','pr_ci_cleanup_uncertainties','pr_hook_pre_observations','pr_hook_candidates','github_poll_state','github_poll_generation','observers','native_observers','native_condition_observers','native_wake_recovery','steers','obligations','obligation_reviews','obligation_review_events','obligation_transfers','validation_evidence','validation_scope_links','result_reports','circular_waits','circular_notices','coordinators','coordinator_alerts','coordinator_hook_events','dependency_notice_uncertainties','delivery_evidence','user_message_observations','condition_groups','condition_members','condition_completions','condition_publications','condition_pending_events','condition_publication_collisions','condition_identity_candidates','condition_alerts')", [], |row| row.get(0))?;
     let unrelated_schema: i64 = db.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type IN ('view','trigger')
          OR (type='table' AND name LIKE 'sqlite_%' AND lower(substr(name,1,7))!='sqlite_')",
@@ -558,6 +560,7 @@ mod tests {
             "automatic_pr_pending_reopens",
             "automatic_pr_closed_cycles",
             "automatic_pr_event_journal",
+            "automatic_pr_event_journal_gc_state",
         ] {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("state.sqlite3");

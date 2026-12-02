@@ -1364,6 +1364,7 @@ where
             report.record(outcome);
         }
     }
+    pr_notifications::retain_event_journal(db, now.saturating_mul(1000))?;
     crate::observability::emit(
         "poll.tick",
         if report.errors.is_empty() {
@@ -3255,7 +3256,10 @@ fn reconcile_timeline_closes(
     let stored_reopens: Vec<i64> = db
         .prepare(
             "SELECT event_at_sec FROM automatic_pr_event_journal
-        WHERE kind='pull_request' AND repo=?1 COLLATE NOCASE AND pr=?2 AND event='reopened'",
+             WHERE kind='pull_request' AND repo=?1 COLLATE NOCASE AND pr=?2 AND event='reopened'
+             UNION SELECT event_at_sec FROM automatic_pr_notifications
+             WHERE kind='pull_request' AND repo=?1 COLLATE NOCASE AND pr=?2 AND event='reopened'
+               AND event_at_sec IS NOT NULL",
         )
         .map_err(|_| Failure::new("database"))?
         .query_map(params![repo, pr], |row| row.get(0))
@@ -3279,7 +3283,10 @@ fn reconcile_timeline_closes(
         let merged = snapshot["merged"].as_bool();
         let existing_close: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM automatic_pr_event_journal
-             WHERE kind='pull_request' AND repo=?1 COLLATE NOCASE AND pr=?2 AND event='closed' AND event_at_sec=?3)",
+             WHERE kind='pull_request' AND repo=?1 COLLATE NOCASE AND pr=?2 AND event='closed' AND event_at_sec=?3)
+             OR EXISTS(SELECT 1 FROM automatic_pr_notifications
+             WHERE kind='pull_request' AND repo=?1 COLLATE NOCASE AND pr=?2
+               AND event='closed' AND event_at_sec=?3)",
             params![repo,pr,second], |row| row.get(0),
         ).map_err(|_| Failure::new("database"))?;
         if current_close && merged == Some(true) && !later_reopen && !existing_close {
@@ -3671,6 +3678,8 @@ fn known_automatic_review_state(
         let exists: bool = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM automatic_pr_event_journal
+                 WHERE kind='review' AND repo=?1 COLLATE NOCASE AND pr=?2 AND event_key=?3)
+                 OR EXISTS(SELECT 1 FROM automatic_pr_notifications
                  WHERE kind='review' AND repo=?1 COLLATE NOCASE AND pr=?2 AND event_key=?3)",
                 params![repo, pr, key],
                 |row| row.get(0),
@@ -10985,6 +10994,27 @@ mod tests {
             panic!("completed one-shot subscription polled again")
         })
         .unwrap();
+    }
+
+    #[test]
+    fn late_review_state_uses_durable_notification_after_journal_collection() {
+        let db = Connection::open_in_memory().unwrap();
+        pr_notifications::initialize(&db).unwrap();
+        let id = "73";
+        let submitted = "2026-01-02T00:00:00Z";
+        let event_key = automatic_review_event_key("owner/repo", "7", &[id, submitted], "approved");
+        db.execute(
+            "INSERT INTO automatic_pr_notifications
+             (id,kind,repo,pr,thread,event,event_key,source,state,event_at_sec,event_at)
+             VALUES('review','review','owner/repo','7','11111111-1111-4111-8111-111111111111',
+                    'approved',?1,'{}','pending',1767312000,?2)",
+            params![event_key, submitted],
+        )
+        .unwrap();
+        assert_eq!(
+            known_automatic_review_state(&db, "owner/repo", "7", id, submitted).unwrap(),
+            Some("approved")
+        );
     }
 
     #[test]

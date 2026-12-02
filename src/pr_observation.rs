@@ -65,6 +65,9 @@ CREATE TABLE IF NOT EXISTS pr_hook_candidates (
 );
 CREATE INDEX IF NOT EXISTS pr_hook_candidate_state
     ON pr_hook_candidates(state, updated_at_ms);
+CREATE INDEX IF NOT EXISTS pr_hook_active_pre_expiry
+    ON pr_hook_pre_observations(expires_at_ms)
+    WHERE state IN ('pending','ambiguous');
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

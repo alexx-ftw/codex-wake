@@ -3438,6 +3438,111 @@ esac
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
+    fn unsupported_group_probe_terminates_process_group_descendants() {
+        use std::fs;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let program = directory.path().join("gh");
+        let leader_file = directory.path().join("leader");
+        let descendant_file = directory.path().join("descendant");
+        fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nsleep 30 &\necho $! > '{}'\nwait\n",
+                leader_file.display(),
+                descendant_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let worker_program = program.clone();
+        let worker = thread::spawn(move || {
+            gh_api_with_probe(
+                &worker_program,
+                "/repos/owner/project/pulls/7",
+                Duration::from_millis(1500),
+                true,
+            )
+        });
+        let files = [&leader_file, &descendant_file];
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !files.iter().all(|path| path.exists()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let ready = files.iter().all(|path| path.exists());
+        let pidfds = if ready {
+            files
+                .iter()
+                .map(|path| {
+                    let pid: libc::pid_t =
+                        fs::read_to_string(path).unwrap().trim().parse().unwrap();
+                    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as libc::c_int };
+                    (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+                })
+                .collect::<Option<Vec<_>>>()
+        } else {
+            None
+        };
+        let result = worker.join().unwrap();
+        assert!(ready, "fallback gh process tree did not become ready");
+        let pidfds = pidfds.expect("open pidfds for the live fallback process tree");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("timed out"), "{error}");
+
+        let all_exited = || {
+            pidfds.iter().all(|fd| {
+                let mut pollfd = libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                (unsafe { libc::poll(&mut pollfd, 1, 0) }) == 1
+                    && pollfd.revents & libc::POLLIN != 0
+            })
+        };
+        let cleanup_deadline = Instant::now() + Duration::from_secs(2);
+        while !all_exited() && Instant::now() < cleanup_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let exited = all_exited();
+        if !exited {
+            for fd in &pidfds {
+                let mut pollfd = libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                if unsafe { libc::poll(&mut pollfd, 1, 0) } == 1
+                    && pollfd.revents & libc::POLLIN != 0
+                {
+                    continue;
+                }
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        fd.as_raw_fd(),
+                        libc::SIGKILL,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    );
+                }
+            }
+            let cleanup_deadline = Instant::now() + Duration::from_secs(1);
+            while !all_exited() && Instant::now() < cleanup_deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(
+            exited,
+            "fallback did not terminate the whole process group within 2s"
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
     fn unsupported_group_probe_preserves_timeout_and_uncertainty() {
         use std::os::unix::fs::PermissionsExt;
 

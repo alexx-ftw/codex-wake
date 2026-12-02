@@ -571,15 +571,16 @@ fn pr_creation_attention(db: &rusqlite::Connection, cursor: Option<i64>) -> Resu
         return Ok(json!({"count":0,"candidates":[],"next_cursor":null}));
     }
     let mut stmt = db.prepare(
-        "SELECT id,number,url,COUNT(*) OVER (),reason,session_id FROM pr_hook_candidates WHERE state='ambiguous' AND consumed_at_ms IS NULL AND (?1 IS NULL OR id < ?1) ORDER BY id DESC LIMIT 21",
+        "SELECT id,number,url,COUNT(*) OVER (),reason,session_id,state FROM pr_hook_candidates WHERE state IN ('ambiguous','inconclusive') AND consumed_at_ms IS NULL AND (?1 IS NULL OR id < ?1) ORDER BY id DESC LIMIT 21",
     )?;
     let rows = stmt.query_map([cursor], |row| {
         let reason: Option<String> = row.get(4)?;
         let session: Option<String> = row.get(5)?;
+        let state: String = row.get(6)?;
         let thread_link = session.as_deref().and_then(|id| uuid::Uuid::parse_str(id).ok())
             .map(|id| format!("codex://threads/{id}"));
         Ok((
-            json!({"id":row.get::<_, i64>(0)?,"number":row.get::<_, i64>(1)?,"url":row.get::<_, String>(2)?,"reason":pr_creation_reason(reason.as_deref()),"thread_link":thread_link}),
+            json!({"id":row.get::<_, i64>(0)?,"number":row.get::<_, i64>(1)?,"url":row.get::<_, String>(2)?,"state":state,"reason":pr_creation_reason(reason.as_deref()),"thread_link":thread_link}),
             row.get::<_, i64>(3)?,
         ))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3333,7 +3334,7 @@ mod hook_output_tests {
     }
 
     #[test]
-    fn ambiguous_observation_is_visible_in_creation_attention_status() {
+    fn ambiguous_and_inconclusive_observations_are_visible_in_creation_attention_status() {
         struct NoNetwork;
         impl pr_observation::PullRequestGetTransport for NoNetwork {
             fn get_pull_request(
@@ -3376,6 +3377,7 @@ mod hook_output_tests {
         assert_eq!(actionable[0]["source"], "pr_creation");
         assert_eq!(actionable[0]["evidence"]["count"], 1);
         assert_eq!(status["candidates"][0]["id"], record.id);
+        assert_eq!(status["candidates"][0]["state"], "ambiguous");
         assert_eq!(status["candidates"][0]["reason"], "correlation_unavailable");
         assert_eq!(
             status["candidates"][0]["thread_link"],
@@ -3388,6 +3390,26 @@ mod hook_output_tests {
         );
         assert!(!status.to_string().contains("private test payload"));
         assert!(status["next_cursor"].is_null());
+
+        db.execute(
+            "UPDATE pr_hook_candidates SET state='inconclusive',reason='GitHub verification returned 404',get_status=404 WHERE id=?1",
+            [record.id],
+        )
+        .unwrap();
+        let inconclusive = pr_creation_attention(&db, None).unwrap();
+        assert_eq!(inconclusive["count"], 1);
+        assert_eq!(inconclusive["candidates"][0]["id"], record.id);
+        assert_eq!(inconclusive["candidates"][0]["state"], "inconclusive");
+        let mut actionable = json!([]);
+        add_pr_creation_notice(&mut actionable, &inconclusive);
+        assert_eq!(actionable[0]["source"], "pr_creation");
+        assert_eq!(actionable[0]["evidence"]["count"], 1);
+        db.execute(
+            "UPDATE pr_hook_candidates SET state='ambiguous',reason='post provenance capture incomplete' WHERE id=?1",
+            [record.id],
+        )
+        .unwrap();
+
         for index in 0..21 {
             db.execute("INSERT INTO pr_hook_candidates(session_id,turn_id,tool_use_id,tool_name,input_digest,number,url,invocation_key,state,created_at_ms,updated_at_ms) SELECT session_id,turn_id,tool_use_id,tool_name,input_digest,number,url,'copy-' || ?1,'ambiguous',created_at_ms,updated_at_ms FROM pr_hook_candidates WHERE id=?2", rusqlite::params![index, record.id]).unwrap();
         }

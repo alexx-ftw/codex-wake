@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 const MAX_EVENT_KEY: usize = 512;
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+const JOURNAL_GC_BATCH_SIZE: usize = 256;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Notification {
@@ -58,6 +59,8 @@ pub(crate) fn initialize(db: &Connection) -> Result<()> {
             state TEXT NOT NULL DEFAULT 'pending'
                 CHECK(state IN ('pending','sending','queued','needs_attention')),
             available_at_ms INTEGER NOT NULL DEFAULT 0,
+            event_at_sec INTEGER,
+            event_at TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             UNIQUE(kind,repo,pr,thread,event_key));
         CREATE TABLE IF NOT EXISTS automatic_pr_event_journal (
@@ -70,6 +73,10 @@ pub(crate) fn initialize(db: &Connection) -> Result<()> {
             event_at TEXT NOT NULL,
             source TEXT NOT NULL,
             PRIMARY KEY(kind,repo,pr,event_key));
+        CREATE TABLE IF NOT EXISTS automatic_pr_event_journal_gc_state (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            last_rowid INTEGER NOT NULL,
+            cycle_max_rowid INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS automatic_pr_lifecycle (
             repo TEXT NOT NULL,
             pr TEXT NOT NULL,
@@ -104,6 +111,16 @@ pub(crate) fn initialize(db: &Connection) -> Result<()> {
             "ALTER TABLE automatic_pr_notifications ADD COLUMN available_at_ms INTEGER NOT NULL DEFAULT 0",
         ),
         (
+            "automatic_pr_notifications",
+            "event_at_sec",
+            "ALTER TABLE automatic_pr_notifications ADD COLUMN event_at_sec INTEGER",
+        ),
+        (
+            "automatic_pr_notifications",
+            "event_at",
+            "ALTER TABLE automatic_pr_notifications ADD COLUMN event_at TEXT",
+        ),
+        (
             "automatic_pr_pending_reopens",
             "timeline_scanned",
             "ALTER TABLE automatic_pr_pending_reopens ADD COLUMN timeline_scanned INTEGER NOT NULL DEFAULT 0 CHECK(timeline_scanned IN (0,1))",
@@ -123,7 +140,143 @@ pub(crate) fn initialize(db: &Connection) -> Result<()> {
             return Err(error.into());
         }
     }
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS automatic_pr_notifications_event_time
+         ON automatic_pr_notifications(kind,repo,pr,event,event_at_sec)",
+    )?;
     Ok(())
+}
+
+/// Delete only journal copies durably represented by every eligible listener.
+/// Each transaction scans at most JOURNAL_GC_BATCH_SIZE rows; skipped records
+/// remain intact and are reconsidered on later cursor cycles.
+pub(crate) fn retain_event_journal(db: &Connection, now_ms: i64) -> Result<usize> {
+    initialize(db)?;
+    crate::pr_observation::initialize(db)?;
+    let mut deleted = 0;
+    loop {
+        let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        let active_pre: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pr_hook_pre_observations
+             WHERE state IN ('pending','ambiguous') AND expires_at_ms>?1)",
+            [now_ms],
+            |row| row.get(0),
+        )?;
+        if active_pre {
+            tx.commit()?;
+            return Ok(deleted);
+        }
+        let (mut cursor, mut cycle_max): (i64, i64) = tx
+            .query_row(
+                "SELECT last_rowid,cycle_max_rowid FROM automatic_pr_event_journal_gc_state WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, 0));
+        if cycle_max == 0 {
+            cycle_max = tx.query_row(
+                "SELECT COALESCE(MAX(rowid),0) FROM automatic_pr_event_journal",
+                [],
+                |row| row.get(0),
+            )?;
+            cursor = 0;
+        }
+        let rows: Vec<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            String,
+            String,
+            i64,
+        )> = {
+            let mut statement = tx.prepare(
+                "SELECT kind,repo,pr,event,event_key,event_at_sec,event_at,source,rowid
+                 FROM automatic_pr_event_journal
+                 WHERE rowid>?1 AND rowid<=?2 ORDER BY rowid LIMIT ?3",
+            )?;
+            statement
+                .query_map(
+                    params![cursor, cycle_max, JOURNAL_GC_BATCH_SIZE as i64],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                            row.get(7)?,
+                            row.get(8)?,
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let scanned_through = rows.last().map(|row| row.8).unwrap_or(0);
+        for (kind, repo, pr, event, key, second, at, source, _rowid) in rows.iter().cloned() {
+            if (kind == "pull_request"
+                && !matches!(
+                    event.as_str(),
+                    "closed" | "merged" | "reopened" | "synchronize" | "base_changed"
+                ))
+                || (kind == "review"
+                    && !matches!(
+                        event.as_str(),
+                        "submitted" | "approved" | "changes_requested"
+                    ))
+                || event.starts_with("pending_")
+                || timestamp_second(&tx, &at).ok() != Some(second)
+            {
+                continue;
+            }
+            let has_listener: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM automatic_pr_notification_listeners
+                 WHERE kind=?1 AND repo=?2 COLLATE NOCASE AND pr=?3 AND registered_at_sec<=?4)",
+                params![kind, repo, pr, second],
+                |row| row.get(0),
+            )?;
+            if !has_listener {
+                continue;
+            }
+            let fully_durable: bool = tx.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM automatic_pr_notification_listeners l
+                 WHERE l.kind=?1 AND l.repo=?2 COLLATE NOCASE AND l.pr=?3 AND l.registered_at_sec<=?4
+                   AND NOT EXISTS(SELECT 1 FROM automatic_pr_notifications n
+                     WHERE n.kind=l.kind AND n.repo=l.repo COLLATE NOCASE AND n.pr=l.pr
+                       AND n.thread=l.thread AND n.event_key=?5 AND n.event=?6 AND n.source=?7
+                       AND n.event_at_sec=?4 AND n.event_at=?8))",
+                params![kind, repo, pr, second, key, event, source, at],
+                |row| row.get(0),
+            )?;
+            if fully_durable {
+                deleted += tx.execute(
+                    "DELETE FROM automatic_pr_event_journal
+                     WHERE kind=?1 AND repo=?2 COLLATE NOCASE AND pr=?3 AND event_key=?4
+                       AND event=?5 AND event_at_sec=?6 AND event_at=?7 AND source=?8",
+                    params![kind, repo, pr, key, event, second, at, source],
+                )?;
+            }
+        }
+        let finished_cycle = rows.len() < JOURNAL_GC_BATCH_SIZE;
+        tx.execute(
+            "INSERT INTO automatic_pr_event_journal_gc_state(id,last_rowid,cycle_max_rowid)
+             VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET
+             last_rowid=excluded.last_rowid,cycle_max_rowid=excluded.cycle_max_rowid",
+            params![
+                if finished_cycle { 0 } else { scanned_through },
+                if finished_cycle { 0 } else { cycle_max }
+            ],
+        )?;
+        tx.commit()?;
+        if finished_cycle {
+            return Ok(deleted);
+        }
+    }
 }
 
 /// Idempotently enable repeat notifications for one PR or review stream and destination.
@@ -437,6 +590,12 @@ fn backfill_historical_pr_changes_in(
                WHERE kind=?8 AND repo=?1 COLLATE NOCASE AND pr=?2 AND event_key=?4)",
             params![old_repo, pr, event, key, second, at, source, kind],
         )?;
+        db.execute(
+            "UPDATE automatic_pr_notifications SET event_at_sec=?5,event_at=?6
+             WHERE kind=?8 AND repo=?1 COLLATE NOCASE AND pr=?2 AND event=?3
+               AND event_key=?4 AND source=?7 AND event_at_sec IS NULL",
+            params![old_repo, pr, event, key, second, at, source, kind],
+        )?;
     }
     Ok(())
 }
@@ -472,11 +631,16 @@ pub(crate) fn replay_listener_events_in(
         .collect::<Vec<_>>()
         .join(",");
     let sql = format!(
-        "SELECT event,event_key,source FROM automatic_pr_event_journal
+        "SELECT event,event_key,source,event_at_sec,event_at FROM automatic_pr_event_journal
          WHERE kind=?1 AND repo=?2 COLLATE NOCASE AND pr=?3 AND event_at_sec>=?4
-           AND event IN ({placeholders}) ORDER BY event_at_sec,event_key"
+           AND event IN ({placeholders})
+         UNION
+         SELECT event,event_key,source,event_at_sec,event_at FROM automatic_pr_notifications
+         WHERE kind=?1 AND repo=?2 COLLATE NOCASE AND pr=?3 AND event_at_sec>=?4
+           AND event IN ({placeholders}) AND event_at_sec IS NOT NULL AND event_at IS NOT NULL
+         ORDER BY 4,2"
     );
-    let rows: Vec<(String, String, String)> = {
+    let rows: Vec<(String, String, String, i64, String)> = {
         let mut statement = db.prepare(&sql)?;
         let mut values = vec![
             rusqlite::types::Value::Text(kind.to_owned()),
@@ -489,14 +653,25 @@ pub(crate) fn replay_listener_events_in(
                 .iter()
                 .map(|event| rusqlite::types::Value::Text((*event).to_owned())),
         );
+        values.extend(
+            replayable_events
+                .iter()
+                .map(|event| rusqlite::types::Value::Text((*event).to_owned())),
+        );
         statement
             .query_map(rusqlite::params_from_iter(values), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
             })?
             .collect::<rusqlite::Result<_>>()?
     };
     let mut inserted = 0;
-    for (event, event_key, source) in rows {
+    for (event, event_key, source, event_at_sec, event_at) in rows {
         let already_delivered: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM automatic_pr_notifications
              WHERE kind=?1 AND repo=?2 COLLATE NOCASE AND pr=?3 AND thread=?4 AND event_key=?5)",
@@ -508,8 +683,8 @@ pub(crate) fn replay_listener_events_in(
         }
         inserted += db.execute(
             "INSERT OR IGNORE INTO automatic_pr_notifications
-             (id,kind,repo,pr,thread,event,event_key,source)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+             (id,kind,repo,pr,thread,event,event_key,source,event_at_sec,event_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
                 Uuid::new_v4().to_string(),
                 kind,
@@ -518,7 +693,9 @@ pub(crate) fn replay_listener_events_in(
                 thread,
                 event,
                 event_key,
-                source
+                source,
+                event_at_sec,
+                event_at
             ],
         )?;
     }
@@ -599,6 +776,7 @@ pub(crate) fn record_event_in(
     let event_at_sec = event_at_sec.context("Invalid event timestamp")?;
     let source = serde_json::to_string(source)?;
     let mut delivery_at_sec = event_at_sec;
+    let mut delivery_at = event_at.to_owned();
     let mut delivery_source = source.clone();
     let journalable = (kind == "pull_request"
         && matches!(
@@ -616,27 +794,44 @@ pub(crate) fn record_event_in(
             )
             .optional()?;
         let journal_event =
-            if let Some((existing, original_at_sec, _, original_source)) = journal_row {
+            if let Some((existing, original_at_sec, original_at, original_source)) = journal_row {
                 delivery_at_sec = original_at_sec;
+                delivery_at = original_at;
                 delivery_source = original_source;
                 existing
             } else {
-                db.execute(
-                    "INSERT OR IGNORE INTO automatic_pr_event_journal
-                 (kind,repo,pr,event,event_key,event_at_sec,event_at,source)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                    params![
-                        kind,
-                        repo,
-                        pr,
-                        event,
-                        event_key,
-                        event_at_sec,
-                        event_at,
-                        source
-                    ],
-                )?;
-                event.to_owned()
+                let durable: Option<(String, i64, String, String)> = db
+                    .query_row(
+                        "SELECT event,event_at_sec,event_at,source FROM automatic_pr_notifications
+                         WHERE kind=?1 AND repo=?2 COLLATE NOCASE AND pr=?3 AND event_key=?4
+                           AND event_at_sec IS NOT NULL AND event_at IS NOT NULL LIMIT 1",
+                        params![kind, repo, pr, event_key],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()?;
+                if let Some((existing, original_at_sec, original_at, original_source)) = durable {
+                    delivery_at_sec = original_at_sec;
+                    delivery_at = original_at;
+                    delivery_source = original_source;
+                    existing
+                } else {
+                    db.execute(
+                        "INSERT OR IGNORE INTO automatic_pr_event_journal
+                         (kind,repo,pr,event,event_key,event_at_sec,event_at,source)
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                        params![
+                            kind,
+                            repo,
+                            pr,
+                            event,
+                            event_key,
+                            event_at_sec,
+                            event_at,
+                            source
+                        ],
+                    )?;
+                    event.to_owned()
+                }
             };
         ensure!(
             journal_event == event,
@@ -675,8 +870,8 @@ pub(crate) fn record_event_in(
         let id = Uuid::new_v4().to_string();
         let inserted = db.execute(
             "INSERT OR IGNORE INTO automatic_pr_notifications
-             (id,kind,repo,pr,thread,event,event_key,source)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+             (id,kind,repo,pr,thread,event,event_key,source,event_at_sec,event_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
                 id,
                 kind,
@@ -685,7 +880,9 @@ pub(crate) fn record_event_in(
                 thread,
                 event,
                 event_key,
-                delivery_source
+                delivery_source,
+                delivery_at_sec,
+                delivery_at
             ],
         )?;
         if inserted != 0 {
@@ -757,6 +954,8 @@ pub(crate) fn record_change_in(
     let pending_event = format!("pending_{event}");
     let exists: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM automatic_pr_event_journal
+         WHERE kind='pull_request' AND repo=?1 COLLATE NOCASE AND pr=?2 AND event_key=?3)
+         OR EXISTS(SELECT 1 FROM automatic_pr_notifications
          WHERE kind='pull_request' AND repo=?1 COLLATE NOCASE AND pr=?2 AND event_key=?3)",
         params![repo, pr, event_key],
         |row| row.get(0),
@@ -780,6 +979,14 @@ pub(crate) fn record_change_in(
     let ambiguous: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM automatic_pr_event_journal
          WHERE kind='pull_request' AND repo=?1 COLLATE NOCASE AND pr=?2
+           AND event IN (?3,?4) AND json_extract(source,?5)=?6
+           AND COALESCE(json_extract(source,'$._wake_change_origin'),'poll') != ?7
+           AND (?8 IS NULL OR event_at_sec>=?8)
+           AND (?7!='poll' OR event_at_sec<=?9)
+           AND (?7!='webhook' OR json_extract(source,'$._wake_change_lower_sec') IS NULL
+                OR json_extract(source,'$._wake_change_lower_sec')<=?9))
+         OR EXISTS(SELECT 1 FROM automatic_pr_notifications
+          WHERE kind='pull_request' AND repo=?1 COLLATE NOCASE AND pr=?2
            AND event IN (?3,?4) AND json_extract(source,?5)=?6
            AND COALESCE(json_extract(source,'$._wake_change_origin'),'poll') != ?7
            AND (?8 IS NULL OR event_at_sec>=?8)
@@ -1846,7 +2053,11 @@ fn journal_event_time(
 ) -> Result<Option<(i64, String)>> {
     let mut statement = db.prepare(
         "SELECT event,event_at_sec,event_at,source FROM automatic_pr_event_journal
-         WHERE kind=?1 AND repo=?2 COLLATE NOCASE AND pr=?3 AND event_key=?4",
+         WHERE kind=?1 AND repo=?2 COLLATE NOCASE AND pr=?3 AND event_key=?4
+         UNION ALL
+         SELECT event,event_at_sec,event_at,source FROM automatic_pr_notifications
+         WHERE kind=?1 AND repo=?2 COLLATE NOCASE AND pr=?3 AND event_key=?4
+           AND event_at_sec IS NOT NULL AND event_at IS NOT NULL",
     )?;
     let mut rows = statement.query(params![
         notification.kind,
@@ -2262,6 +2473,415 @@ fn claim_next(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn journal_row(db: &Connection, event: &str, key: &str, at: &str, source: &str) {
+        initialize(db).unwrap();
+        let second = timestamp_second(db, at).unwrap();
+        db.execute(
+            "INSERT INTO automatic_pr_event_journal
+             (kind,repo,pr,event,event_key,event_at_sec,event_at,source)
+             VALUES('pull_request','owner/repo','7',?1,?2,?3,?4,?5)",
+            params![event, key, second, at, source],
+        )
+        .unwrap();
+    }
+
+    fn listener(db: &Connection, thread: &str, registered_at_sec: i64) {
+        db.execute(
+            "INSERT INTO automatic_pr_notification_listeners
+             (kind,repo,pr,thread,registered_at_sec)
+             VALUES('pull_request','owner/repo','7',?1,?2)",
+            params![thread, registered_at_sec],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn polling_webhook_equivalence_survives_journal_collection() {
+        let db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        let event_at = "2025-01-02T00:00:00Z";
+        let second = timestamp_second(&db, event_at).unwrap();
+        listener(&db, "11111111-1111-4111-8111-111111111111", second - 10);
+        let poll_source = json!({
+            "action":"synchronize",
+            "number":7,
+            "repository":{"full_name":"owner/repo"},
+            "pull_request":{"number":7,"updated_at":event_at,"head":{"sha":"abc"}},
+            "_wake_change_origin":"poll",
+            "_wake_change_lower_sec":second - 10
+        });
+        assert_eq!(
+            record_change_in(
+                &db,
+                "owner/repo",
+                "7",
+                "synchronize",
+                event_at,
+                "poll-key",
+                &poll_source,
+                false,
+                false,
+                Some(second - 10),
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(retain_event_journal(&db, 0).unwrap(), 1);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM automatic_pr_event_journal", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+
+        let webhook_source = json!({
+            "action":"synchronize",
+            "number":7,
+            "repository":{"full_name":"owner/repo"},
+            "pull_request":{"number":7,"updated_at":event_at,"head":{"sha":"abc"}},
+            "_wake_change_origin":"webhook"
+        });
+        assert_eq!(
+            record_change_in(
+                &db,
+                "owner/repo",
+                "7",
+                "synchronize",
+                event_at,
+                "webhook-key",
+                &webhook_source,
+                true,
+                false,
+                Some(second),
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM automatic_pr_notifications", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM automatic_pr_event_journal WHERE event='pending_synchronize'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn retention_prunes_only_fully_durable_events_and_keeps_delivery_state() {
+        let db = Connection::open_in_memory().unwrap();
+        let at = "2025-01-01T00:00:00Z";
+        let second = timestamp_second(&db, at).unwrap();
+        let source =
+            r#"{"pull_request":{"updated_at":"2025-01-01T00:00:00Z","head":{"sha":"abc"}}}"#;
+        journal_row(&db, "synchronize", "event-1", at, source);
+        for (thread, state) in [
+            ("thread-pending", "pending"),
+            ("thread-sending", "sending"),
+            ("thread-queued", "queued"),
+            ("thread-uncertain", "needs_attention"),
+        ] {
+            listener(&db, thread, second);
+            db.execute(
+                "INSERT INTO automatic_pr_notifications
+                 (id,kind,repo,pr,thread,event,event_key,source,state,event_at_sec,event_at)
+                 VALUES(?1,'pull_request','owner/repo','7',?2,'synchronize',
+                        'event-1',?3,?4,?5,?6)",
+                params![thread, thread, source, state, second, at],
+            )
+            .unwrap();
+        }
+        listener(&db, "registered-after-event", second + 1);
+        assert_eq!(retain_event_journal(&db, 0).unwrap(), 1);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM automatic_pr_event_journal", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        let states: Vec<String> = db
+            .prepare("SELECT state FROM automatic_pr_notifications ORDER BY state")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            states,
+            vec!["needs_attention", "pending", "queued", "sending"]
+        );
+        assert_eq!(db.query_row("SELECT count(*) FROM automatic_pr_notifications WHERE source=?1 AND event_at_sec=?2 AND event_at=?3",params![source,second,at],|r|r.get::<_,i64>(0)).unwrap(),4);
+    }
+
+    #[test]
+    fn retention_keeps_incomplete_boundary_pending_and_candidate_evidence() {
+        let db = Connection::open_in_memory().unwrap();
+        let at = "2025-01-01T00:00:00Z";
+        let second = timestamp_second(&db, at).unwrap();
+        let source =
+            r#"{"pull_request":{"updated_at":"2025-01-01T00:00:00Z","head":{"sha":"abc"}}}"#;
+        journal_row(&db, "synchronize", "event-missing", at, source);
+        listener(&db, "thread-a", second);
+        assert_eq!(retain_event_journal(&db, 0).unwrap(), 0);
+        db.execute(
+            "INSERT INTO automatic_pr_event_journal
+            (kind,repo,pr,event,event_key,event_at_sec,event_at,source)
+            VALUES('pull_request','owner/repo','7','pending_synchronize','pending-1',?1,?2,?3)",
+            params![second, at, source],
+        )
+        .unwrap();
+        assert_eq!(retain_event_journal(&db, 0).unwrap(), 0);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM automatic_pr_event_journal", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        crate::pr_observation::initialize(&db).unwrap();
+        db.execute(
+            "INSERT INTO pr_hook_candidates
+            (tool_name,number,url,invocation_key,state,created_at_ms,updated_at_ms)
+            VALUES('tool',7,'https://github.com/owner/repo/pull/7','candidate','verified',0,0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO automatic_pr_notifications
+            (id,kind,repo,pr,thread,event,event_key,source,state,event_at_sec,event_at)
+            VALUES('notification','pull_request','owner/repo','7','thread-a','synchronize',
+                   'event-missing',?1,'pending',?2,?3)",
+            params![source, second, at],
+        )
+        .unwrap();
+        assert_eq!(retain_event_journal(&db, 0).unwrap(), 1);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM pr_hook_candidates WHERE consumed_at_ms IS NULL",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        db.execute("UPDATE pr_hook_candidates SET consumed_at_ms=1", [])
+            .unwrap();
+        assert_eq!(retain_event_journal(&db, 0).unwrap(), 0);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM automatic_pr_event_journal WHERE event='pending_synchronize'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn retention_fails_closed_for_active_pre_observations() {
+        let db = Connection::open_in_memory().unwrap();
+        let at = "2025-01-01T00:00:00Z";
+        let second = timestamp_second(&db, at).unwrap();
+        let source =
+            r#"{"pull_request":{"updated_at":"2025-01-01T00:00:00Z","head":{"sha":"abc"}}}"#;
+        journal_row(&db, "synchronize", "event-1", at, source);
+        listener(&db, "thread-a", second);
+        db.execute(
+            "INSERT INTO automatic_pr_notifications
+            (id,kind,repo,pr,thread,event,event_key,source,event_at_sec,event_at)
+            VALUES('notification','pull_request','owner/repo','7','thread-a','synchronize',
+                   'event-1',?1,?2,?3)",
+            params![source, second, at],
+        )
+        .unwrap();
+        crate::pr_observation::initialize(&db).unwrap();
+        db.execute(
+            "INSERT INTO pr_hook_pre_observations
+            (observed_at_ms,expires_at_ms,state) VALUES(0,100,'pending')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(retain_event_journal(&db, 99).unwrap(), 0);
+        assert_eq!(retain_event_journal(&db, 100).unwrap(), 1);
+    }
+
+    #[test]
+    fn journal_collection_processes_all_batches_and_preserves_unconfirmed_rows() {
+        let db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        let at = "2025-01-01T00:00:00Z";
+        let second = timestamp_second(&db, at).unwrap();
+        let source = r#"{"pull_request":{"updated_at":"2025-01-01T00:00:00Z"}}"#;
+        listener(&db, "thread-a", second);
+        let total = JOURNAL_GC_BATCH_SIZE * 2 + 44;
+        for index in 0..total {
+            let key = format!("event-{index:04}");
+            db.execute(
+                "INSERT INTO automatic_pr_event_journal
+                 (kind,repo,pr,event,event_key,event_at_sec,event_at,source)
+                 VALUES('pull_request','owner/repo','7','closed',?1,?2,?3,?4)",
+                params![key, second, at, source],
+            )
+            .unwrap();
+            if index != 0 {
+                db.execute(
+                    "INSERT INTO automatic_pr_notifications
+                     (id,kind,repo,pr,thread,event,event_key,source,event_at_sec,event_at)
+                     VALUES(?1,'pull_request','owner/repo','7','thread-a','closed',?2,?3,?4,?5)",
+                    params![format!("notification-{index}"), key, source, second, at],
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(retain_event_journal(&db, 0).unwrap(), total - 1);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM automatic_pr_event_journal", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        db.execute(
+            "INSERT INTO automatic_pr_notifications
+             (id,kind,repo,pr,thread,event,event_key,source,event_at_sec,event_at)
+             VALUES('notification-0','pull_request','owner/repo','7','thread-a','closed','event-0000',?1,?2,?3)",
+            params![source, second, at],
+        )
+        .unwrap();
+        assert_eq!(retain_event_journal(&db, 0).unwrap(), 1);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM automatic_pr_event_journal", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn legacy_delivery_without_event_time_is_not_backfilled_or_collected() {
+        let db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        let at = "2025-01-01T00:00:00Z";
+        let second = timestamp_second(&db, at).unwrap();
+        let source = r#"{"pull_request":{"updated_at":"2025-01-01T00:00:00Z"}}"#;
+        journal_row(&db, "synchronize", "legacy-event", at, source);
+        listener(&db, "thread-a", second);
+        db.execute(
+            "INSERT INTO automatic_pr_notifications
+             (id,kind,repo,pr,thread,event,event_key,source)
+             VALUES('legacy','pull_request','owner/repo','7','thread-a','synchronize','legacy-event',?1)",
+            [source],
+        ).unwrap();
+        initialize(&db).unwrap();
+        initialize(&db).unwrap();
+        let saved_time: Option<i64> = db
+            .query_row(
+                "SELECT event_at_sec FROM automatic_pr_notifications WHERE id='legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved_time, None);
+        assert_eq!(retain_event_journal(&db, 0).unwrap(), 0);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM automatic_pr_event_journal WHERE event_key='legacy-event'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn late_candidate_replays_event_after_journal_collection() {
+        let db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        let event_at = "2025-01-02T00:00:00Z";
+        let event_second = timestamp_second(&db, event_at).unwrap();
+        let creation_second = timestamp_second(&db, "2025-01-01T00:00:00Z").unwrap();
+        let source = json!({
+            "repository":{"full_name":"owner/repo"},
+            "pull_request":{"number":7,"updated_at":event_at,"closed_at":event_at}
+        });
+        let event_key = super::super::stable_source_key(
+            "pull_request",
+            "owner/repo",
+            "7",
+            "closed",
+            "",
+            &[event_at],
+        );
+        listener(&db, "old-listener", creation_second);
+        assert_eq!(
+            record_event(
+                &db,
+                "pull_request",
+                "owner/repo",
+                "7",
+                "closed",
+                event_at,
+                &event_key,
+                &source
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        let before_gc: (Option<i64>,Option<String>) = db.query_row(
+            "SELECT event_at_sec,event_at FROM automatic_pr_notifications WHERE thread='old-listener' AND event_key=?1",
+            [&event_key],
+            |r| Ok((r.get(0)?,r.get(1)?)),
+        ).unwrap();
+        assert_eq!(before_gc, (Some(event_second), Some(event_at.to_owned())));
+        assert_eq!(retain_event_journal(&db, 0).unwrap(), 1);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM automatic_pr_event_journal WHERE event_key=?1",
+                [&event_key],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+
+        crate::pr_observation::initialize(&db).unwrap();
+        db.execute(
+            "INSERT INTO pr_hook_candidates
+             (tool_name,number,url,invocation_key,state,created_at_ms,updated_at_ms)
+             VALUES('tool',7,'https://github.com/owner/repo/pull/7','late-candidate','verified',10,10)",
+            [],
+        ).unwrap();
+        register_in_since(
+            &db,
+            "pull_request",
+            "owner/repo",
+            "7",
+            "22222222-2222-4222-8222-222222222222",
+            creation_second,
+        )
+        .unwrap();
+        let replayed: (String, i64, String, String) = db
+            .query_row(
+                "SELECT event,event_at_sec,event_at,source FROM automatic_pr_notifications
+             WHERE thread='22222222-2222-4222-8222-222222222222' AND event_key=?1",
+                [&event_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(replayed.0, "closed");
+        assert_eq!(replayed.1, event_second);
+        assert_eq!(replayed.2, event_at);
+        assert_eq!(serde_json::from_str::<Value>(&replayed.3).unwrap(), source);
+    }
 
     #[test]
     fn timeline_close_reopen_close_dispatches_both_distinct_closes_once() {
