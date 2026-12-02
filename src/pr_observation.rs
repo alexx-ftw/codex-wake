@@ -430,8 +430,9 @@ fn gh_direct_provenance(
     Ok(Some(format!("{:x}", digest.finalize())))
 }
 
-// Only versions whose DefaultHost and configuration loading were checked are
-// supported. Errors and unsupported YAML are deliberately ambiguous.
+// Current stable gh 2.x versions are admitted only when the runtime config
+// probe below exposes the expected direct-host and socket flags. The older
+// pre-api_host config format remains limited to the specifically checked 2.99.0.
 fn gh_supported_version(gh: &std::path::Path) -> std::result::Result<bool, TransportFailure> {
     let version = crate::manager::run(Command::new(gh).arg("--version"), Duration::from_secs(5))
         .map_err(|_| TransportFailure::Network)?;
@@ -439,8 +440,28 @@ fn gh_supported_version(gh: &std::path::Path) -> std::result::Result<bool, Trans
         return Err(TransportFailure::Network);
     }
     let version = std::str::from_utf8(&version.stdout).map_err(|_| TransportFailure::Network)?;
-    let words: Vec<_> = version.split_whitespace().take(3).collect();
-    Ok(words == ["gh", "version", "2.99.0"] || words == ["gh", "version", "2.103.3"])
+    Ok(supported_gh_release(version))
+}
+
+fn supported_gh_release(version: &str) -> bool {
+    let Some(version) = version
+        .strip_prefix("gh version ")
+        .and_then(|value| value.split_whitespace().next())
+    else {
+        return false;
+    };
+    let parts: Vec<_> = version.split('.').collect();
+    if !parts
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    match parts.as_slice() {
+        ["2", "99", "0"] => true,
+        ["2", minor, _] => minor.parse::<u32>().is_ok_and(|minor| minor >= 100),
+        _ => false,
+    }
 }
 
 fn gh_default_host_is_github(_gh: &std::path::Path) -> std::result::Result<bool, TransportFailure> {
@@ -2461,7 +2482,7 @@ mod tests {
             TEST_GH_PROVENANCE.with(|state| *state.borrow_mut() = None);
             let cwd = std::env::current_dir().unwrap();
             let path = std::env::var_os("CODEX_WAKE_TEST_PROVENANCE_DB").unwrap();
-            let mut db = Connection::open(path).unwrap();
+            let mut db = Connection::open(&path).unwrap();
             let command = std::env::var("CODEX_WAKE_TEST_PROVENANCE_COMMAND").unwrap();
             if phase == "pre" {
                 let mut event = pre("s", "t", "call", &command);
@@ -2518,7 +2539,12 @@ mod tests {
                     panic!("candidate missing")
                 };
                 let expected = std::env::var("CODEX_WAKE_TEST_PROVENANCE_EXPECTED").unwrap();
-                assert_eq!(record.state.as_str(), expected);
+                assert_eq!(
+                    record.state.as_str(),
+                    expected,
+                    "phase={phase} database={}",
+                    path.display()
+                );
             }
             return;
         }
@@ -2553,12 +2579,12 @@ mod tests {
         let bin = root.path().join("gh-real");
         std::fs::write(
             &bin,
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then if [ \"$CODEX_WAKE_TEST_UNKNOWN\" = 1 ]; then printf 'gh version 2.98.0\\n'; elif [ \"$CODEX_WAKE_TEST_LEGACY\" = 1 ]; then printf 'gh version 2.99.0\\n'; else printf 'gh version 2.103.3\\n'; fi; elif [ \"$1\" = auth ]; then exit 19; elif [ \"$1\" = api ]; then [ \"$2\" = https://api.github.com/repos/acme/widget/pulls/42 ] && [ \"$3\" = --method ] && [ \"$4\" = GET ] && [ \"$5\" = --include ] || exit 9; printf 'HTTP/2 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n{\"number\":42,\"html_url\":\"https://github.com/acme/widget/pull/42\",\"created_at\":\"2025-01-02T03:04:06Z\",\"base\":{\"ref\":\"main\",\"repo\":{\"full_name\":\"acme/widget\"}},\"head\":{\"ref\":\"feature\"},\"user\":{\"login\":\"alice\"}}'; elif [ \"$CODEX_WAKE_TEST_GATEWAY\" = 1 ]; then printf 'api_host=gateway.example\\nhttp_unix_socket=\\n'; else printf 'api_host=\\nhttp_unix_socket=\\n'; fi\n",
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then if [ \"$CODEX_WAKE_TEST_UNKNOWN\" = 1 ]; then printf 'gh version 2.98.0\\n'; elif [ \"$CODEX_WAKE_TEST_LEGACY\" = 1 ]; then printf 'gh version 2.99.0\\n'; elif [ \"$CODEX_WAKE_TEST_MODERN\" = 1 ]; then printf 'gh version 2.106.0 (2026-11-25)\\n'; else printf 'gh version 2.103.3\\n'; fi; elif [ \"$1\" = auth ]; then exit 19; elif [ \"$1\" = api ]; then [ \"$2\" = https://api.github.com/repos/acme/widget/pulls/42 ] && [ \"$3\" = --method ] && [ \"$4\" = GET ] && [ \"$5\" = --include ] || exit 9; printf 'HTTP/2 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n{\"number\":42,\"html_url\":\"https://github.com/acme/widget/pull/42\",\"created_at\":\"2025-01-02T03:04:06Z\",\"base\":{\"ref\":\"main\",\"repo\":{\"full_name\":\"acme/widget\"}},\"head\":{\"ref\":\"feature\"},\"user\":{\"login\":\"alice\"}}'; elif [ \"$CODEX_WAKE_TEST_GATEWAY\" = 1 ]; then printf 'api_host=gateway.example\\nhttp_unix_socket=\\n'; else printf 'api_host=\\nhttp_unix_socket=\\n'; fi\n",
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
         let unsupported_get = root.path().join("unsupported-get-gh");
-        std::fs::write(&unsupported_get, "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'gh version 2.104.0\\n'; elif [ \"$1\" = config ]; then printf 'api_host=\\nhttp_unix_socket=\\n'; else touch \"$0.called\"; fi\n").unwrap();
+        std::fs::write(&unsupported_get, "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'gh version 3.0.0\\n'; elif [ \"$1\" = config ]; then printf 'api_host=\\nhttp_unix_socket=\\n'; else touch \"$0.called\"; fi\n").unwrap();
         std::fs::set_permissions(&unsupported_get, std::fs::Permissions::from_mode(0o700)).unwrap();
         let first = root.path().join("first");
         let second = root.path().join("second");
@@ -2592,7 +2618,8 @@ mod tests {
             child.env_clear().env("HOME", root.path()).args(["--exact", "pr_observation::tests::isolated_hook_checks_real_gh_and_git_across_path_change", "--nocapture"])
                 .current_dir(&repo).env(PHASE, phase).env("CODEX_WAKE_TEST_PROVENANCE_DB", db)
                 .env("CODEX_WAKE_TEST_PROVENANCE_COMMAND", command).env("CODEX_WAKE_TEST_PROVENANCE_EXPECTED", expected)
-                .env("CODEX_WAKE_TEST_GATEWAY", if db.file_name().unwrap().to_string_lossy().starts_with("gateway-") { "1" } else { "0" })
+                .env("CODEX_WAKE_TEST_GATEWAY", if db.file_name().unwrap().to_string_lossy().starts_with("gateway-") || db.file_name().unwrap().to_string_lossy().starts_with("modern-gateway") { "1" } else { "0" })
+                .env("CODEX_WAKE_TEST_MODERN", if db.file_name().unwrap().to_string_lossy().starts_with("modern-") { "1" } else { "0" })
                 .env("CODEX_WAKE_TEST_LEGACY", if db.file_name().unwrap().to_string_lossy().starts_with("legacy-") { "1" } else { "0" })
                 .env("CODEX_WAKE_TEST_UNKNOWN", if filename.starts_with("unknown-") { "1" } else { "0" })
                 .env("CODEX_WAKE_TEST_DEFAULT_FOREIGN", if db.file_name().unwrap().to_string_lossy().starts_with("foreign-default-") { "1" } else { "0" })
@@ -2630,6 +2657,14 @@ mod tests {
         .iter()
         .enumerate()
         {
+            if index == 0 {
+                let modern = root.path().join("modern-direct.sqlite");
+                run("pre", &first, &modern, command, "verified");
+                run("post", &second, &modern, command, "verified");
+                let modern_gateway = root.path().join("modern-gateway.sqlite");
+                run("pre", &first, &modern_gateway, command, "ambiguous");
+                run("post", &second, &modern_gateway, command, "ambiguous");
+            }
             let db = root.path().join(format!("direct-{index}.sqlite"));
             run("pre", &first, &db, command, "verified");
             run("post", &second, &db, command, "verified");
@@ -2810,6 +2845,25 @@ mod tests {
         assert!(!legacy_gh_without_api_host("not gh"));
         assert!(direct_gh_config("http_unix_socket=\napi_host=\n"));
         assert!(!direct_gh_config("http_unix_socket=\n"));
+    }
+
+    #[test]
+    fn modern_stable_gh_versions_require_runtime_config_flags() {
+        assert!(supported_gh_release("gh version 2.106.0 (2026-11-25)"));
+        assert!(supported_gh_release("gh version 2.103.3"));
+        assert!(supported_gh_release("gh version 2.107.0"));
+        assert!(!supported_gh_release("gh version 2.106.0-rc.1"));
+        assert!(!supported_gh_release("gh version 3.0.0"));
+        assert!(!supported_gh_release("gh version 2.99.1"));
+        assert!(!supported_gh_release("not gh version 2.106.0"));
+        assert!(direct_gh_config("api_host=\nhttp_unix_socket=\n"));
+        assert!(!direct_gh_config(
+            "api_host=gateway.example\nhttp_unix_socket=\n"
+        ));
+        assert!(!direct_gh_config("api_host=\n"));
+        assert!(!direct_gh_config(
+            "api_host=\nhttp_unix_socket=/run/gh.sock\n"
+        ));
     }
 
     #[test]
