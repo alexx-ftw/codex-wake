@@ -1526,7 +1526,7 @@ pub fn status(db: &Connection) -> Result<Value> {
     };
     let pr_ci_uncertain_trackers = count("pr_ci_trackers", uncertain_query)?;
     let (last_success, next_poll, calls): (Option<i64>, Option<i64>, i64) = db.query_row(
-        "SELECT max(last_success_ms),min(next_poll_ms),coalesce(sum(calls),0) FROM github_poll_state", [],
+        "SELECT max(last_success_ms),min(CASE WHEN page=0 OR endpoint NOT LIKE '/repos/%/issues/%/timeline%' THEN next_poll_ms END),coalesce(sum(calls),0) FROM github_poll_state", [],
         |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     let mut statement = db.prepare("SELECT error_category,count(*) FROM github_poll_state WHERE error_category IS NOT NULL GROUP BY error_category")?;
     let errors = statement
@@ -3853,8 +3853,22 @@ where
         ),
         _ => return Err(response.failure()),
     };
-    if !serde_json::from_str::<Value>(&body).is_ok_and(|value| value.is_array()) {
-        return Err(Failure::new("invalid_response"));
+    let value =
+        serde_json::from_str::<Value>(&body).map_err(|_| Failure::new("invalid_response"))?;
+    let events = value
+        .as_array()
+        .ok_or_else(|| Failure::new("invalid_response"))?;
+    for event in events {
+        if matches!(event["event"].as_str(), Some("closed" | "reopened")) {
+            let timestamp = event["created_at"]
+                .as_str()
+                .ok_or_else(|| Failure::new("invalid_response"))?;
+            if event["id"].as_i64().is_none()
+                || pr_notifications::timestamp_second(db, timestamp).is_err()
+            {
+                return Err(Failure::new("invalid_response"));
+            }
+        }
     }
     let mut hydrated = response;
     hydrated.status = 200;
@@ -7941,6 +7955,31 @@ mod tests {
     }
 
     #[test]
+    fn timeline_page_rejects_incomplete_lifecycle_event_before_caching() {
+        let db = db();
+        let calls = std::cell::Cell::new(0);
+        let route = "/repos/owner/repo/issues/7/timeline?per_page=100&page=2";
+        let result = fetch_timeline_page(
+            &db,
+            &mut |_, _| {
+                Ok(response(
+                    json!([{"event":"closed","created_at":"2025-01-01T00:00:00Z"}]),
+                    false,
+                ))
+            },
+            route,
+            &calls,
+            true,
+        );
+        assert!(result.is_err());
+        assert!(
+            state(&db, &page_cache_endpoint(route).unwrap(), 2)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn timeline_page_cache_is_staged_in_bounded_batches_without_skipping_pages() {
         let db = db();
         let calls = std::cell::Cell::new(0);
@@ -11324,6 +11363,18 @@ mod tests {
         crate::conditions::initialize(&db).unwrap();
         initialize(&db).unwrap();
         db
+    }
+
+    #[test]
+    fn status_ignores_timeline_cache_but_keeps_scheduled_pages() {
+        let db = db();
+        db.execute_batch(
+            "INSERT INTO github_poll_state(endpoint,page,next_poll_ms,backoff_ms,calls) VALUES
+             ('/repos/owner/repo/issues/7/timeline?per_page=100',1,0,60000,1),
+             ('/repos/owner/repo/pulls/7/reviews',1,1234,60000,1);",
+        )
+        .unwrap();
+        assert_eq!(status(&db).unwrap()["next_poll_ms"], 1234);
     }
     #[test]
     fn status_counts_cleanup_uncertainty_without_exposing_error_text() {
