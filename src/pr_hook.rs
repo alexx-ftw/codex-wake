@@ -69,16 +69,53 @@ fn parse_bash_candidate(event: &Value) -> Option<PrCandidate> {
     None
 }
 
-/// `gh pr create` may print the URL even if a later follow-up (for example
-/// attaching the PR to an issue) fails. Only accept the bare URL line; Codex
-/// hook output does not contain model-facing `Process exited...` headers.
+/// `gh pr create` may print the URL followed by its `gh event listen` hint.
+/// Accept that exact known shape, but reject other output and model-facing
+/// `Process exited...` headers.
 fn parse_cli_url_output(output: &str) -> Option<PrCandidate> {
     let mut lines = output.lines();
     let url = lines.next()?.trim();
-    if lines.any(|line| !line.trim().is_empty()) {
+    let mut remaining: Vec<_> = lines.collect();
+    while remaining.last().is_some_and(|line| line.trim().is_empty()) {
+        remaining.pop();
+    }
+    if !remaining.is_empty() && !is_gh_event_listen_hint(&remaining, url) {
         return None;
     }
     parse_github_pr_url(url)
+}
+
+fn is_gh_event_listen_hint(lines: &[&str], url: &str) -> bool {
+    const HINT: &str = "hint: if you need to wait for this pull request to be reviewed, merged, or closed before continuing, use this instead of polling:";
+    const BULLETS: [&str; 4] = [
+        "  - Events carry no details; read the pull request to see what changed.",
+        "  - It misses changes made before it starts, so read the pull request once it is running.",
+        "  - See `gh event listen --help` for other event types.",
+        "  - Event subscriptions are in preview and may not be enabled for your account.",
+    ];
+    if lines.len() != 8 || lines[0] != HINT {
+        return false;
+    }
+    let command = format!("    gh event listen --resource {url} --event ");
+    let Some(events) = lines[1].strip_prefix(&command) else {
+        return false;
+    };
+    if events.is_empty()
+        || !events
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b',' | b'_'))
+    {
+        return false;
+    }
+    let timeout = lines[3]
+        .strip_prefix("  - Add `--timeout` to stop waiting after a while, for example `--timeout ")
+        .and_then(|line| line.strip_suffix("`; it then exits with status 8."));
+    timeout.is_some_and(|value| {
+        let digits = value.strip_suffix(['s', 'm', 'h']).unwrap_or("");
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    }) && lines[2]
+        == "  - It prints the first event as a JSON line on stdout and exits; run it again to wait for the next one."
+        && lines[4..] == BULLETS
 }
 
 fn gh_repo_option(args: &[String]) -> Option<Option<String>> {
@@ -810,6 +847,29 @@ mod tests {
                 url: "http://github.com/acme/widget/pull/42".into(),
             })
         );
+    }
+
+    #[test]
+    fn accepts_real_gh_create_url_followed_by_event_listen_hint() {
+        let output = "https://github.com/acme/widget/pull/42\nhint: if you need to wait for this pull request to be reviewed, merged, or closed before continuing, use this instead of polling:\n    gh event listen --resource https://github.com/acme/widget/pull/42 --event com.github.pull_request.review.submitted.v1,com.github.pull_request.state.changed.v1\n  - It prints the first event as a JSON line on stdout and exits; run it again to wait for the next one.\n  - Add `--timeout` to stop waiting after a while, for example `--timeout 30m`; it then exits with status 8.\n  - Events carry no details; read the pull request to see what changed.\n  - It misses changes made before it starts, so read the pull request once it is running.\n  - See `gh event listen --help` for other event types.\n  - Event subscriptions are in preview and may not be enabled for your account.\n";
+        let candidate = parse_pr_candidate(&bash("gh pr create", output)).unwrap();
+        assert_eq!(candidate.number, 42);
+        assert_eq!(candidate.url, "https://github.com/acme/widget/pull/42");
+    }
+
+    #[test]
+    fn rejects_forged_or_ambiguous_gh_create_trailing_output() {
+        let output = "https://github.com/acme/widget/pull/42\nhint: if you need to wait for this pull request to be reviewed, merged, or closed before continuing, use this instead of polling:\n    gh event listen --resource https://github.com/acme/other/pull/42 --event com.github.pull_request.state.changed.v1\n  - It prints the first event as a JSON line on stdout and exits; run it again to wait for the next one.\n  - Add `--timeout` to stop waiting after a while, for example `--timeout 30m`; it then exits with status 8.\n  - Events carry no details; read the pull request to see what changed.\n  - It misses changes made before it starts, so read the pull request once it is running.\n  - See `gh event listen --help` for other event types.\n  - Event subscriptions are in preview and may not be enabled for your account.\n";
+        assert!(parse_pr_candidate(&bash("gh pr create", output)).is_none());
+
+        let output = "https://github.com/acme/widget/pull/42\nhint: unexpected https://github.com/acme/other/pull/42";
+        assert!(parse_pr_candidate(&bash("gh pr create", output)).is_none());
+
+        let output = "https://github.com/acme/widget/pull/42\nhttps://github.com/acme/other/pull/7";
+        assert!(parse_pr_candidate(&bash("gh pr create", output)).is_none());
+
+        let output = "https://github.com/acme/widget/pull/42\n\nhint: if you need to wait for this pull request to be reviewed, merged, or closed before continuing, use this instead of polling:";
+        assert!(parse_pr_candidate(&bash("gh pr create", output)).is_none());
     }
 
     #[test]

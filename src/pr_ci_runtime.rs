@@ -3784,7 +3784,7 @@ esac
             true,
         )
         .unwrap_err();
-        assert!(error.to_string().contains("Start gh failed"));
+        assert!(error.to_string().contains("Start gh failed"), "{error:#}");
         assert!(
             !error
                 .chain()
