@@ -7,13 +7,14 @@ use crate::pr_ci::{self, ApiResponse, Delivery, PollReport};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::Value;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-use std::{error::Error, fmt, io::Read};
+use std::{error::Error, fmt, io::Read, ops::Deref};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "pr_ci_legacy.rs"]
@@ -33,9 +34,31 @@ const DELIVERY_LEASE: Duration = Duration::from_secs(180);
 /// suspended writer whose RPC outlives that deadline.
 pub const NATIVE_WAKE_INTENT_LEASE_MS: i64 = 180_000;
 
+/// A native wake lock released by its acquiring process even if a child inherited its fd.
+pub struct NativeWakeLock {
+    file: std::fs::File,
+    owner_pid: libc::pid_t,
+}
+
+impl Deref for NativeWakeLock {
+    type Target = std::fs::File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.file
+    }
+}
+
+impl Drop for NativeWakeLock {
+    fn drop(&mut self) {
+        if unsafe { libc::getpid() } == self.owner_pid {
+            unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+}
+
 /// Acquire one of a fixed set of database-local locks. Locks are never unlinked:
 /// removing a held lock could allow a second process to lock a different inode.
-pub fn try_native_wake_lock(db: &Connection, client_id: &str) -> Result<Option<std::fs::File>> {
+pub fn try_native_wake_lock(db: &Connection, client_id: &str) -> Result<Option<NativeWakeLock>> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let id = uuid::Uuid::parse_str(client_id)?;
@@ -67,7 +90,10 @@ pub fn try_native_wake_lock(db: &Connection, client_id: &str) -> Result<Option<s
         }
         return Err(error.into());
     }
-    Ok(Some(lock))
+    Ok(Some(NativeWakeLock {
+        file: lock,
+        owner_pid: unsafe { libc::getpid() },
+    }))
 }
 
 fn memory_lock_namespace(db: &Connection) -> Result<String> {
@@ -2054,6 +2080,120 @@ mod tests {
         assert!(try_native_wake_lock(&shared_b, id).unwrap().is_none());
         drop(lock);
         assert!(try_native_wake_lock(&shared_b, id).unwrap().is_some());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn raw_clone_child_retaining_fd_observes_parent_drop_release_flock() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let db = Connection::open_in_memory().unwrap();
+        let id = "11111111-1111-4111-8111-111111111113";
+        let lock = try_native_wake_lock(&db, id).unwrap().unwrap();
+        let mut status_pipe = [-1; 2];
+        let mut command_pipe = [-1; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(status_pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        assert_eq!(
+            unsafe { libc::pipe2(command_pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        // SAFETY: pipe2 returned two owned descriptors for each pipe.
+        let (status_reader, status_writer) = unsafe {
+            (
+                OwnedFd::from_raw_fd(status_pipe[0]),
+                OwnedFd::from_raw_fd(status_pipe[1]),
+            )
+        };
+        let (command_reader, command_writer) = unsafe {
+            (
+                OwnedFd::from_raw_fd(command_pipe[0]),
+                OwnedFd::from_raw_fd(command_pipe[1]),
+            )
+        };
+        let pid =
+            unsafe { libc::syscall(libc::SYS_clone, libc::SIGCHLD, 0, 0, 0, 0) as libc::pid_t };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                libc::close(status_reader.as_raw_fd());
+                libc::close(command_writer.as_raw_fd());
+                let inherited = libc::fcntl(lock.as_raw_fd(), libc::F_GETFD) >= 0;
+                let _ = libc::write(
+                    status_writer.as_raw_fd(),
+                    (&inherited as *const bool).cast(),
+                    1,
+                );
+                let mut command = 0u8;
+                if libc::read(
+                    command_reader.as_raw_fd(),
+                    (&mut command as *mut u8).cast(),
+                    1,
+                ) != 1
+                {
+                    libc::_exit(2);
+                }
+                let retained = libc::fcntl(lock.as_raw_fd(), libc::F_GETFD) >= 0;
+                let _ = libc::write(
+                    status_writer.as_raw_fd(),
+                    (&retained as *const bool).cast(),
+                    1,
+                );
+                libc::pause();
+                libc::_exit(0);
+            }
+        }
+        drop((status_writer, command_reader));
+        let mut inherited = false;
+        let first_read = unsafe {
+            libc::read(
+                status_reader.as_raw_fd(),
+                (&mut inherited as *mut bool).cast(),
+                1,
+            )
+        };
+        let blocked_before_drop = try_native_wake_lock(&db, id).unwrap().is_none();
+        drop(lock);
+        let reacquired_while_child_lives = try_native_wake_lock(&db, id).unwrap();
+        let command = 1u8;
+        let command_write = unsafe {
+            libc::write(
+                command_writer.as_raw_fd(),
+                (&command as *const u8).cast(),
+                1,
+            )
+        };
+        let mut retained = false;
+        let second_read = unsafe {
+            libc::read(
+                status_reader.as_raw_fd(),
+                (&mut retained as *mut bool).cast(),
+                1,
+            )
+        };
+        let mut child_status = 0;
+        let killed = unsafe { libc::kill(pid, libc::SIGKILL) };
+        let waited = unsafe { libc::waitpid(pid, &mut child_status, 0) };
+        assert_eq!((first_read, second_read, command_write), (1, 1, 1));
+        assert!(
+            inherited && retained,
+            "raw clone child did not retain the inherited fd"
+        );
+        assert!(
+            blocked_before_drop,
+            "a second lock bypassed the parent's live lock"
+        );
+        assert!(
+            reacquired_while_child_lives.is_some(),
+            "parent Drop did not release flock while child retained fd"
+        );
+        assert_eq!(
+            (killed, waited),
+            (0, pid),
+            "raw clone child ended unexpectedly: {child_status:#x}"
+        );
     }
 
     #[test]

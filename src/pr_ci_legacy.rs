@@ -467,3 +467,44 @@ pub(super) fn gh_api(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gh_sys_clone_path_keeps_native_wake_lock_scoped_to_the_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let gh = directory.path().join("gh");
+        std::fs::write(&gh, "#!/bin/sh\nprintf '%s\\n' '{\"data\":[]}'\n").unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let lock =
+            crate::pr_ci_runtime::try_native_wake_lock(&db, "11111111-1111-4111-8111-111111111114")
+                .unwrap()
+                .unwrap();
+
+        let response = gh_api(
+            &gh,
+            "repos/example/repo/pulls",
+            ".[]",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+
+        assert_eq!(response.status, 200);
+        assert!(
+            crate::pr_ci_runtime::try_native_wake_lock(&db, "11111111-1111-4111-8111-111111111114")
+                .unwrap()
+                .is_none()
+        );
+        drop(lock);
+        assert!(
+            crate::pr_ci_runtime::try_native_wake_lock(&db, "11111111-1111-4111-8111-111111111114")
+                .unwrap()
+                .is_some()
+        );
+    }
+}

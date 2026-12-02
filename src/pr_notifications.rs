@@ -182,17 +182,7 @@ pub(crate) fn retain_event_journal(db: &Connection, now_ms: i64) -> Result<usize
             )?;
             cursor = 0;
         }
-        let rows: Vec<(
-            String,
-            String,
-            String,
-            String,
-            String,
-            i64,
-            String,
-            String,
-            i64,
-        )> = {
+        let rows = {
             let mut statement = tx.prepare(
                 "SELECT kind,repo,pr,event,event_key,event_at_sec,event_at,source,rowid
                  FROM automatic_pr_event_journal
@@ -203,19 +193,19 @@ pub(crate) fn retain_event_journal(db: &Connection, now_ms: i64) -> Result<usize
                     params![cursor, cycle_max, JOURNAL_GC_BATCH_SIZE as i64],
                     |row| {
                         Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                            row.get(6)?,
-                            row.get(7)?,
-                            row.get(8)?,
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, i64>(5)?,
+                            row.get::<_, String>(6)?,
+                            row.get::<_, String>(7)?,
+                            row.get::<_, i64>(8)?,
                         ))
                     },
                 )?
-                .collect::<rusqlite::Result<_>>()?
+                .collect::<rusqlite::Result<Vec<_>>>()?
         };
         let scanned_through = rows.last().map(|row| row.8).unwrap_or(0);
         for (kind, repo, pr, event, key, second, at, source, _rowid) in rows.iter().cloned() {
