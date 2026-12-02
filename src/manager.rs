@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use hmac::{Hmac, Mac};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{HashMap, HashSet},
     env,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -178,6 +180,7 @@ pub(crate) fn source_digest() -> String {
     for source in [
         include_bytes!("main.rs").as_slice(),
         include_bytes!("manager.rs").as_slice(),
+        include_bytes!("lib.rs").as_slice(),
         include_bytes!("coordination_view.rs").as_slice(),
         include_bytes!("conditions.rs").as_slice(),
         include_bytes!("condition_alerts.rs").as_slice(),
@@ -192,6 +195,17 @@ pub(crate) fn source_digest() -> String {
         include_bytes!("templates.rs").as_slice(),
         include_bytes!("execution.rs").as_slice(),
         include_bytes!("rules.rs").as_slice(),
+        include_bytes!("pr_ci.rs").as_slice(),
+        include_bytes!("pr_ci_runtime.rs").as_slice(),
+        include_bytes!("pr_ci_legacy.rs").as_slice(),
+        include_bytes!("pr_ci_legacy/fds.rs").as_slice(),
+        include_bytes!("pr_ci_legacy/guard.rs").as_slice(),
+        include_bytes!("pr_ci_legacy/start.rs").as_slice(),
+        include_bytes!("pr_ci_legacy/supervisor.rs").as_slice(),
+        include_bytes!("pr_notifications.rs").as_slice(),
+        include_bytes!("pr_hook.rs").as_slice(),
+        include_bytes!("pr_observation.rs").as_slice(),
+        include_bytes!("pr_registration.rs").as_slice(),
         include_bytes!("uninstall.rs").as_slice(),
         include_bytes!("host_cleanup.rs").as_slice(),
         include_bytes!("observability.rs").as_slice(),
@@ -869,6 +883,17 @@ fn remove_stale_socket_in(path: &Path, temp: &Path) -> Result<()> {
     Ok(())
 }
 
+fn pr_ci_cleanup_uncertain_count(result: &Result<codex_wake::pr_ci::PollReport>) -> usize {
+    match result {
+        Ok(report) => report.cleanup_uncertain,
+        Err(error) => usize::from(
+            error
+                .chain()
+                .any(|cause| cause.is::<codex_wake::pr_ci::ProcessCleanupUncertain>()),
+        ),
+    }
+}
+
 pub fn run_receiver(config: &Config) -> Result<()> {
     require_installed(config)?;
     let root = env::current_exe()?
@@ -944,10 +969,20 @@ pub fn run_receiver(config: &Config) -> Result<()> {
     }
     crate::observability::emit("receiver.start", "ok", "", None, Duration::ZERO, 1);
     // Observation must keep running while accepted deliveries wait on a busy Codex thread.
-    for source in ["github", "external", "native", "delivery"] {
+    for source in [
+        "github",
+        "external",
+        "native",
+        "delivery",
+        "pr-ci",
+        "pr-ci-delivery",
+        "native-wake-recovery",
+        "pr-registration",
+    ] {
         let poll_config = config.clone();
         thread::spawn(move || {
             let mut history_scans = std::collections::HashMap::new();
+            let mut journal_gc_pending = false;
             loop {
                 let result = (|| -> Result<()> {
                     let mut db = crate::bridge::connect(&poll_config.db)?;
@@ -955,7 +990,8 @@ pub fn run_receiver(config: &Config) -> Result<()> {
                     crate::rules::initialize(&db)?;
                     match source {
                         "github" => {
-                            crate::polling::tick(&db, &poll_config.gh)?;
+                            journal_gc_pending =
+                                crate::polling::tick_and_check_journal_gc(&db, &poll_config.gh)?;
                         }
                         "external" => {
                             crate::observers::tick(&db, &poll_config.codex)?;
@@ -967,6 +1003,132 @@ pub fn run_receiver(config: &Config) -> Result<()> {
                                 &mut history_scans,
                             )?;
                         }
+                        "pr-ci" => {
+                            let now = i64::try_from(
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)?
+                                    .as_millis(),
+                            )?;
+                            let result = codex_wake::pr_ci_runtime::poll_one_with_gh(
+                                &db,
+                                &poll_config.gh,
+                                now,
+                            );
+                            let cleanup_uncertain = pr_ci_cleanup_uncertain_count(&result);
+                            if cleanup_uncertain > 0 {
+                                crate::observability::emit(
+                                    "poll.pr_ci",
+                                    "error",
+                                    "process_cleanup_uncertain",
+                                    None,
+                                    Duration::ZERO,
+                                    cleanup_uncertain as u64,
+                                );
+                            }
+                            let report = result?;
+                            if !report.errors.is_empty() {
+                                bail!("PR CI polling failed; see tracking status");
+                            }
+                            if report.unlinked_runs > 0 {
+                                crate::observability::emit(
+                                    "poll.pr_ci",
+                                    "partial",
+                                    "unlinked_runs",
+                                    None,
+                                    Duration::ZERO,
+                                    report.unlinked_runs as u64,
+                                );
+                            }
+                        }
+                        "pr-ci-delivery" => {
+                            let now = i64::try_from(
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)?
+                                    .as_millis(),
+                            )?;
+                            crate::dispatch_ci_with_queue(
+                                &mut db,
+                                &poll_config,
+                                now,
+                                |thread, message, id, resume| {
+                                    crate::execution::queue_with_identity(
+                                        &poll_config.codex,
+                                        thread,
+                                        message,
+                                        id,
+                                        resume,
+                                        Duration::from_secs(120),
+                                    )
+                                },
+                            )?;
+                        }
+                        "native-wake-recovery" => {
+                            let now = i64::try_from(
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)?
+                                    .as_millis(),
+                            )?;
+                            let mut wake = |thread: &str, accepted_ids: &[String]| {
+                                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                                let remaining = || {
+                                    deadline
+                                        .checked_duration_since(std::time::Instant::now())
+                                        .filter(|timeout| !timeout.is_zero())
+                                        .ok_or_else(|| {
+                                            anyhow::Error::new(NativeWakeRecoveryDeadlineExpired)
+                                        })
+                                };
+                                let accepted_ids = accepted_ids.iter().cloned().collect();
+                                let result = start_accepted_native_message(
+                                    &db,
+                                    thread,
+                                    &accepted_ids,
+                                    &mut |method, params| {
+                                        crate::goals::rpc_with_timeout(
+                                            &poll_config.codex,
+                                            method,
+                                            params,
+                                            remaining()?,
+                                        )
+                                    },
+                                );
+                                if result.is_err() {
+                                    crate::observability::emit(
+                                        "native_wake.recovery",
+                                        "needs_attention",
+                                        "queue_reconciliation_deferred",
+                                        None,
+                                        Duration::ZERO,
+                                        1,
+                                    );
+                                }
+                                result
+                            };
+                            let recovered = codex_wake::pr_ci_runtime::recover_native_wake_intents(
+                                &db, now, &mut wake,
+                            )?
+                                + codex_wake::pr_ci_runtime::recover_native_wake_retries(
+                                    &db, now, &mut wake,
+                                )?;
+                            if recovered > 0 {
+                                crate::observability::emit(
+                                    "native_wake.recovery",
+                                    "ok",
+                                    "recovery_rows_cleared",
+                                    None,
+                                    Duration::ZERO,
+                                    recovered as u64,
+                                );
+                            }
+                        }
+                        "pr-registration" => {
+                            let now = i64::try_from(
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)?
+                                    .as_millis(),
+                            )?;
+                            crate::pr_registration::reconcile(&mut db, &poll_config, now)?;
+                        }
                         _ => {
                             crate::native_poll::tick(&db, &poll_config.codex)?;
                         }
@@ -974,6 +1136,7 @@ pub fn run_receiver(config: &Config) -> Result<()> {
                     Ok(())
                 })();
                 if let Err(error) = result {
+                    journal_gc_pending = false;
                     crate::observability::emit(
                         "poll.cycle",
                         "error",
@@ -983,11 +1146,15 @@ pub fn run_receiver(config: &Config) -> Result<()> {
                         1,
                     );
                 }
-                thread::sleep(Duration::from_secs(if source == "delivery" {
-                    5
+                if source == "github" && journal_gc_pending {
+                    thread::yield_now();
                 } else {
-                    1
-                }));
+                    thread::sleep(Duration::from_secs(if source == "delivery" {
+                        5
+                    } else {
+                        1
+                    }));
+                }
             }
         });
     }
@@ -1016,6 +1183,11 @@ pub fn run_receiver(config: &Config) -> Result<()> {
                 crate::process_interrupts(&config, &db)?;
                 crate::bridge::dispatch(&mut db, &config.codex, Duration::from_secs(120))?;
                 crate::subscriptions::dispatch(&mut db, &config.codex, Duration::from_secs(120))?;
+                crate::polling::pr_notifications::dispatch(
+                    &mut db,
+                    &config.codex,
+                    Duration::from_secs(120),
+                )?;
                 crate::conditions::initialize(&db)?;
                 crate::dispatch_conditions(&db, &config.codex)?;
                 crate::obligations::dispatch(&mut db, &config.codex, Duration::from_secs(120))?;
@@ -1491,9 +1663,1402 @@ pub fn remove_service(config: &Config) -> Result<()> {
     Ok(())
 }
 
+fn list_thread_queue(
+    thread: &str,
+    call: &mut impl FnMut(&str, Value) -> Result<Value>,
+) -> Result<Vec<Value>> {
+    let mut cursor: Option<String> = None;
+    let mut items = Vec::new();
+    for _ in 0..100 {
+        let mut params = json!({"threadId":thread,"limit":100});
+        if let Some(cursor) = cursor.take() {
+            params["cursor"] = json!(cursor);
+        }
+        let response = call("thread/queue/list", params)?;
+        items.extend(
+            response
+                .get("data")
+                .and_then(Value::as_array)
+                .context("Queue list response has no data array")?
+                .iter()
+                .cloned(),
+        );
+        match response
+            .get("nextCursor")
+            .context("Queue list response has no nextCursor")?
+        {
+            Value::Null => return Ok(items),
+            Value::String(next) if !next.is_empty() => cursor = Some(next.clone()),
+            _ => bail!("Queue list returned an invalid cursor"),
+        }
+    }
+    bail!("Queue list exceeded the recovery page limit")
+}
+
+fn execution_evidence(
+    db: &rusqlite::Connection,
+    thread: &str,
+    client_ids: &HashSet<String>,
+    call: &mut impl FnMut(&str, Value) -> Result<Value>,
+) -> Result<HashSet<String>> {
+    crate::delivery_evidence::initialize(db)?;
+    let mut sorted_ids = client_ids.iter().collect::<Vec<_>>();
+    sorted_ids.sort_unstable();
+    let scope = format!("{:x}", Sha256::digest(serde_json::to_vec(&sorted_ids)?));
+    let mut observed = HashSet::new();
+    for client_id in client_ids {
+        if db.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM user_message_observations
+                 WHERE target_thread=?1 AND client_user_message_id=?2
+             )",
+            rusqlite::params![thread, client_id],
+            |row| row.get::<_, bool>(0),
+        )? {
+            observed.insert(client_id.clone());
+        }
+    }
+    if observed.len() == client_ids.len() {
+        db.execute(
+            "DELETE FROM native_history_scan_checkpoint WHERE target_thread=?1 AND accepted_scope=?2",
+            rusqlite::params![thread, scope],
+        )?;
+        return Ok(observed);
+    }
+
+    let checkpoint: Option<(String, String, String)> = db
+        .query_row(
+            "SELECT next_cursor,observed_ids,seen_cursors
+             FROM native_history_scan_checkpoint WHERE target_thread=?1 AND accepted_scope=?2",
+            rusqlite::params![thread, scope],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let (mut cursor, mut seen_cursors, persisted_observed, completed) = match checkpoint {
+        Some((next, observed_json, seen_json)) => (
+            (!next.is_empty()).then_some(next.clone()),
+            serde_json::from_str::<HashSet<String>>(&seen_json)
+                .context("Stored history cursor checkpoint is invalid")?,
+            serde_json::from_str::<HashSet<String>>(&observed_json)
+                .context("Stored history evidence checkpoint is invalid")?,
+            next.is_empty(),
+        ),
+        None => (None, HashSet::new(), HashSet::new(), false),
+    };
+    observed.extend(
+        persisted_observed
+            .into_iter()
+            .filter(|client_id| client_ids.contains(client_id)),
+    );
+    if completed {
+        seen_cursors.clear();
+    }
+    loop {
+        let mut params = json!({
+            "threadId":thread,
+            "limit":100,
+            "sortDirection":"desc",
+            "itemsView":"full"
+        });
+        if let Some(cursor) = cursor.as_ref() {
+            params["cursor"] = json!(cursor);
+        }
+        let page = call("thread/turns/list", params)?;
+        let turns = page["data"]
+            .as_array()
+            .context("History response has no data array")?;
+        for item in turns
+            .iter()
+            .filter_map(|turn| turn["items"].as_array())
+            .flatten()
+            .filter(|item| item["type"] == "userMessage")
+        {
+            if let Some(client_id) = item["clientId"].as_str()
+                && client_ids.contains(client_id)
+            {
+                observed.insert(client_id.to_owned());
+            }
+        }
+        if observed.len() == client_ids.len() {
+            db.execute(
+                "DELETE FROM native_history_scan_checkpoint WHERE target_thread=?1 AND accepted_scope=?2",
+                rusqlite::params![thread, scope],
+            )?;
+            return Ok(observed);
+        }
+        match &page["nextCursor"] {
+            Value::Null => {
+                // Empty next_cursor marks a completed scan without changing the existing schema.
+                let observed_json = serde_json::to_string(&observed)?;
+                let seen_json = serde_json::to_string(&seen_cursors)?;
+                db.execute(
+                    "INSERT INTO native_history_scan_checkpoint
+                         (target_thread,accepted_scope,next_cursor,observed_ids,seen_cursors)
+                     VALUES(?1,?2,'',?3,?4)
+                     ON CONFLICT(target_thread,accepted_scope) DO UPDATE SET
+                         next_cursor='',observed_ids=excluded.observed_ids,seen_cursors=excluded.seen_cursors",
+                    rusqlite::params![thread, scope, observed_json, seen_json],
+                )?;
+                return Ok(observed);
+            }
+            Value::String(next)
+                if !next.is_empty() && next.len() <= 2048 && seen_cursors.insert(next.clone()) =>
+            {
+                cursor = Some(next.clone());
+                let observed_json = serde_json::to_string(&observed)?;
+                let seen_json = serde_json::to_string(&seen_cursors)?;
+                db.execute(
+                    "INSERT INTO native_history_scan_checkpoint
+                         (target_thread,accepted_scope,next_cursor,observed_ids,seen_cursors)
+                     VALUES(?1,?2,?3,?4,?5)
+                     ON CONFLICT(target_thread,accepted_scope) DO UPDATE SET
+                         next_cursor=excluded.next_cursor,
+                         observed_ids=excluded.observed_ids,
+                         seen_cursors=excluded.seen_cursors",
+                    rusqlite::params![thread, scope, next, observed_json, seen_json],
+                )?;
+            }
+            _ => anyhow::bail!("History returned an invalid or repeated cursor"),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct NativeWakeRecoveryDeadlineExpired;
+
+impl std::fmt::Display for NativeWakeRecoveryDeadlineExpired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Native wake recovery deadline expired before RPC")
+    }
+}
+
+impl std::error::Error for NativeWakeRecoveryDeadlineExpired {}
+
+fn clear_completed_history_scan_checkpoint(
+    db: &rusqlite::Connection,
+    thread: &str,
+    client_ids: &HashSet<String>,
+) -> Result<()> {
+    let mut sorted_ids = client_ids.iter().collect::<Vec<_>>();
+    sorted_ids.sort_unstable();
+    let scope = format!("{:x}", Sha256::digest(serde_json::to_vec(&sorted_ids)?));
+    db.execute(
+        "DELETE FROM native_history_scan_checkpoint
+         WHERE target_thread=?1 AND accepted_scope=?2 AND next_cursor=''",
+        rusqlite::params![thread, scope],
+    )?;
+    Ok(())
+}
+
+fn start_accepted_native_message(
+    db: &rusqlite::Connection,
+    thread: &str,
+    accepted_ids: &HashSet<String>,
+    call: &mut impl FnMut(&str, Value) -> Result<Value>,
+) -> Result<()> {
+    ensure!(
+        !accepted_ids.is_empty(),
+        "No accepted message identities to recover"
+    );
+    let read = call(
+        "thread/read",
+        json!({"threadId":thread,"includeTurns":false}),
+    )?;
+    let mut status = read
+        .pointer("/thread/status/type")
+        .and_then(Value::as_str)
+        .context("Thread read response has no status")?
+        .to_owned();
+    let was_unloaded = status == "notLoaded";
+    if was_unloaded {
+        call(
+            "thread/resume",
+            json!({"threadId":thread,"excludeTurns":true}),
+        )?;
+        status = call(
+            "thread/read",
+            json!({"threadId":thread,"includeTurns":false}),
+        )?
+        .pointer("/thread/status/type")
+        .and_then(Value::as_str)
+        .context("Resumed thread read response has no status")?
+        .to_owned();
+    }
+    let initial_items = list_thread_queue(thread, call)?;
+    let mut accepted_items = HashMap::<&str, Vec<&str>>::new();
+    for item in &initial_items {
+        let client_id = item
+            .get("clientUserMessageId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .context(
+                "Queue item has no attributable client identity; preserving recovery uncertainty",
+            )?;
+        if accepted_ids.contains(client_id) {
+            let queued_id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .context("Accepted queue item has no submission identity")?;
+            accepted_items.entry(client_id).or_default().push(queued_id);
+        }
+    }
+    let mut observed = execution_evidence(db, thread, accepted_ids, call)?;
+    let queued_to_start = initial_items.iter().find_map(|item| {
+        let client_id = item.get("clientUserMessageId")?.as_str()?;
+        let queued_ids = accepted_items.get(client_id)?;
+        (queued_ids.len() == 1 && !observed.contains::<str>(client_id))
+            .then_some((client_id, queued_ids[0]))
+    });
+    let mut started_client_id = None;
+    if !was_unloaded
+        && status == "idle"
+        && let Some((client_id, queued_id)) = queued_to_start
+    {
+        // Codex rechecks idle state atomically at start_turn_if_idle and retains the
+        // queued item unless the turn actually starts. A lost response stays uncertain.
+        if let Err(error) = call(
+            "thread/queue/start",
+            json!({"threadId":thread,"queuedSubmissionId":queued_id}),
+        ) {
+            if error
+                .downcast_ref::<NativeWakeRecoveryDeadlineExpired>()
+                .is_none()
+            {
+                clear_completed_history_scan_checkpoint(db, thread, accepted_ids)?;
+            }
+            return Err(error);
+        }
+        started_client_id = Some(client_id);
+        observed = execution_evidence(db, thread, accepted_ids, call)?;
+    }
+    ensure!(
+        observed.len() == accepted_ids.len()
+            && !accepted_items.iter().any(|(client_id, queued_ids)| {
+                !queued_ids.is_empty()
+                    && observed.contains::<str>(client_id)
+                    && Some(*client_id) != started_client_id
+            }),
+        "Accepted notification is absent from the queue without exact execution evidence; preserving recovery uncertainty"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_uncertainty_is_visible_when_marker_persistence_fails() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        let thread = "11111111-1111-4111-8111-111111111111";
+        codex_wake::pr_ci::register(&mut db, "owner/repo", "7", thread).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_marker BEFORE INSERT ON pr_ci_cleanup_uncertainties
+             BEGIN SELECT RAISE(ABORT, 'private sqlite detail'); END;",
+        )
+        .unwrap();
+        let result = codex_wake::pr_ci::poll(&db, 100, |_| {
+            Err(anyhow::Error::new(
+                codex_wake::pr_ci::ProcessCleanupUncertain,
+            ))
+        });
+        assert_eq!(pr_ci_cleanup_uncertain_count(&result), 1);
+        assert!(!format!("{:#}", result.unwrap_err()).contains("private sqlite detail"));
+    }
+
+    const RECOVERY_THREAD: &str = "11111111-1111-4111-8111-111111111111";
+
+    fn recovery_row_count(db: &rusqlite::Connection) -> i64 {
+        db.query_row("SELECT COUNT(*) FROM native_wake_recovery", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    fn record_exact_user_message(db: &mut rusqlite::Connection, client_id: &str) {
+        crate::delivery_evidence::initialize(db).unwrap();
+        let event_key = format!("event-{client_id}");
+        db.execute(
+            "INSERT INTO delivery_evidence
+             (event_key,target_thread,client_user_message_id,coverage_state,identity_verified,updated_ms)
+             VALUES(?1,?2,?3,'unknown',1,0)",
+            rusqlite::params![event_key, RECOVERY_THREAD, client_id],
+        )
+        .unwrap();
+        crate::delivery_evidence::record_notifications(
+            db,
+            &event_key,
+            RECOVERY_THREAD,
+            client_id,
+            &[json!({
+                "method":"item/started",
+                "params":{
+                    "threadId":RECOVERY_THREAD,
+                    "turnId":"turn-exact",
+                    "item":{"type":"userMessage","id":"item-exact","clientId":client_id}
+                }
+            })],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn native_wake_recovery_uses_exact_warning_id_not_old_uncertain_delivery() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        codex_wake::pr_ci::initialize(&db).unwrap();
+        let event = crate::delivery_evidence::source_fields_identity(
+            "github.pr_ci.workflow_run.completed",
+            &["owner/repo", "42", "124", "1"],
+        )
+        .unwrap();
+        let current_id =
+            crate::delivery_evidence::client_user_message_id(&event, RECOVERY_THREAD).unwrap();
+        record_exact_user_message(&mut db, &current_id);
+        codex_wake::pr_ci_runtime::record_native_wake_recovery(
+            &db,
+            RECOVERY_THREAD,
+            "native_queue_resume_warning",
+            &current_id,
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO pr_ci_deliveries
+             (id,repo,pull_number,sha,run_id,attempt,thread,conclusion,source_json,state)
+             VALUES(2,'owner/repo',42,?1,124,1,?2,'success','{}','delivered')",
+            rusqlite::params!["b".repeat(40), RECOVERY_THREAD],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO pr_ci_deliveries
+             (id,repo,pull_number,sha,run_id,attempt,thread,conclusion,source_json,state)
+             VALUES(1,'owner/repo',42,?1,123,1,?2,'success','{}','needs_attention')",
+            rusqlite::params!["a".repeat(40), RECOVERY_THREAD],
+        )
+        .unwrap();
+        let recovered = codex_wake::pr_ci_runtime::recover_native_wake_retries(
+            &db,
+            1_001,
+            |thread, ids| {
+                assert_eq!(ids, std::slice::from_ref(&current_id));
+                let accepted_ids = ids.iter().cloned().collect();
+                start_accepted_native_message(
+                    &db,
+                    thread,
+                    &accepted_ids,
+                    &mut |method, _| match method {
+                        "thread/read" => Ok(json!({"thread":{"status":{"type":"idle"}}})),
+                        "thread/queue/list" => Ok(json!({"data":[{"id":"current-item","clientUserMessageId":current_id}],"nextCursor":null})),
+                        "thread/turns/list" => Ok(json!({"data":[],"nextCursor":null})),
+                        other => panic!("unexpected recovery RPC {other}"),
+                    },
+                )
+            },
+        )
+        .unwrap();
+
+        assert_eq!(recovered, 0);
+        assert_eq!(recovery_row_count(&db), 1);
+        let states: Vec<(i64, String)> = db
+            .prepare("SELECT id,state FROM pr_ci_deliveries ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            states,
+            [(1, "needs_attention".into()), (2, "delivered".into())]
+        );
+    }
+
+    #[test]
+    fn native_wake_recovery_clears_only_with_exact_execution_evidence_when_queue_item_is_gone() {
+        for record_second in [false, true] {
+            let mut db = rusqlite::Connection::open_in_memory().unwrap();
+            codex_wake::pr_ci_runtime::record_native_wake_recovery(
+                &db,
+                RECOVERY_THREAD,
+                "native_queue_resume_warning",
+                "10000000-0000-4000-8000-000000000011",
+            )
+            .unwrap();
+            codex_wake::pr_ci_runtime::record_native_wake_recovery(
+                &db,
+                RECOVERY_THREAD,
+                "native_queue_resume_warning",
+                "10000000-0000-4000-8000-000000000012",
+            )
+            .unwrap();
+            record_exact_user_message(&mut db, "10000000-0000-4000-8000-000000000011");
+            if record_second {
+                record_exact_user_message(&mut db, "10000000-0000-4000-8000-000000000012");
+            }
+
+            let recovered = codex_wake::pr_ci_runtime::recover_native_wake_retries(
+                &db,
+                1_001,
+                |thread, ids| {
+                    let accepted_ids = ids.iter().cloned().collect();
+                    start_accepted_native_message(&db, thread, &accepted_ids, &mut |method, _| {
+                        match method {
+                            "thread/read" => Ok(json!({"thread":{"status":{"type":"idle"}}})),
+                            "thread/queue/list" | "thread/turns/list" => {
+                                Ok(json!({"data":[],"nextCursor":null}))
+                            }
+                            other => panic!("unexpected recovery RPC {other}"),
+                        }
+                    })
+                },
+            )
+            .unwrap();
+
+            assert_eq!(recovered, if record_second { 1 } else { 0 });
+            assert_eq!(recovery_row_count(&db), if record_second { 0 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn native_wake_recovery_uses_exact_paged_history_evidence_for_pr_messages() {
+        for has_exact_id in [false, true] {
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            crate::polling::pr_notifications::initialize(&db).unwrap();
+            codex_wake::pr_ci_runtime::record_native_wake_recovery(
+                &db,
+                RECOVERY_THREAD,
+                "native_queue_resume_warning",
+                "10000000-0000-4000-8000-000000000021",
+            )
+            .unwrap();
+            let accepted_id = "10000000-0000-4000-8000-000000000021";
+            db.execute(
+                "INSERT INTO automatic_pr_notifications
+                 (id,kind,repo,pr,thread,event,event_key,source,state)
+                 VALUES(?1,'pull_request','owner/repo','42',?2,'closed','event-42','{}','queued')",
+                rusqlite::params![accepted_id, RECOVERY_THREAD],
+            )
+            .unwrap();
+            crate::delivery_evidence::initialize(&db).unwrap();
+            let evidence_count: i64 = db
+                .query_row("SELECT count(*) FROM delivery_evidence", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(evidence_count, 0);
+            let mut history_calls = 0;
+            let recovered =
+                codex_wake::pr_ci_runtime::recover_native_wake_retries(&db, 1_001, |thread, ids| {
+                    let accepted_ids = ids.iter().cloned().collect();
+                    start_accepted_native_message(
+                        &db,
+                        thread,
+                        &accepted_ids,
+                        &mut |method, params| match method {
+                            "thread/read" => Ok(json!({"thread":{"status":{"type":"idle"}}})),
+                            "thread/queue/list" => {
+                                assert_eq!(params["threadId"], RECOVERY_THREAD);
+                                Ok(json!({"data":[],"nextCursor":null}))
+                            }
+                            "thread/turns/list" => {
+                                assert_eq!(params["threadId"], RECOVERY_THREAD);
+                                history_calls += 1;
+                                if history_calls == 1 {
+                                    Ok(json!({
+                                        "data":[{"id":"newer-turn","items":[{
+                                            "type":"userMessage",
+                                            "id":"unrelated-item",
+                                            "clientId":"different-client-id"
+                                        }]}],
+                                        "nextCursor":"older-page"
+                                    }))
+                                } else {
+                                    Ok(json!({
+                                        "data":[{"id":"older-turn","items":[{
+                                            "type":"userMessage",
+                                            "id":"executed-pr-message",
+                                            "clientId":if has_exact_id { accepted_id } else { "different-client-id" }
+                                        }]}],
+                                        "nextCursor":null
+                                    }))
+                                }
+                            }
+                            other => panic!("unexpected recovery RPC {other}"),
+                        },
+                    )
+                })
+                .unwrap();
+
+            assert_eq!(recovered, if has_exact_id { 1 } else { 0 });
+            assert_eq!(recovery_row_count(&db), if has_exact_id { 0 } else { 1 });
+            assert_eq!(history_calls, 2);
+        }
+    }
+
+    #[test]
+    fn native_wake_recovery_starts_the_exact_unexecuted_queue_item() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        codex_wake::pr_ci_runtime::record_native_wake_recovery(
+            &db,
+            RECOVERY_THREAD,
+            "native_queue_resume_warning",
+            "10000000-0000-4000-8000-000000000031",
+        )
+        .unwrap();
+        let accepted_id = "10000000-0000-4000-8000-000000000031";
+        let queued_id = "queued-submission-31";
+        let mut methods = Vec::new();
+        let mut history_calls = 0;
+        let recovered =
+            codex_wake::pr_ci_runtime::recover_native_wake_retries(&db, 1_001, |thread, ids| {
+                assert_eq!(ids, &[accepted_id.to_owned()]);
+                let accepted_ids = ids.iter().cloned().collect();
+                start_accepted_native_message(&db, thread, &accepted_ids, &mut |method, params| {
+                    methods.push(method.to_owned());
+                    match method {
+                        "thread/read" => Ok(json!({"thread":{"status":{"type":"idle"}}})),
+                        "thread/queue/list" => Ok(json!({"data":[
+                            {"id":queued_id,"clientUserMessageId":accepted_id},
+                            {"id":"queue-item-2","clientUserMessageId":"unrelated-client-id"}
+                        ],"nextCursor":null})),
+                        "thread/turns/list" => {
+                            history_calls += 1;
+                            Ok(if history_calls == 1 {
+                                json!({"data":[],"nextCursor":null})
+                            } else {
+                                json!({"data":[{"items":[{"type":"userMessage","clientId":accepted_id}]}],"nextCursor":null})
+                            })
+                        }
+                        "thread/queue/start" => {
+                            assert_eq!(params["threadId"], thread);
+                            assert_eq!(params["queuedSubmissionId"], queued_id);
+                            Ok(json!({"turn":{"id":"started-turn"}}))
+                        }
+                        other => panic!("unexpected recovery RPC {other}"),
+                    }
+                })
+            })
+            .unwrap();
+
+        assert_eq!(recovered, 1);
+        assert_eq!(recovery_row_count(&db), 0);
+        assert_eq!(history_calls, 2);
+        assert_eq!(
+            methods.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "thread/read",
+                "thread/queue/list",
+                "thread/turns/list",
+                "thread/queue/start",
+                "thread/turns/list"
+            ]
+        );
+        assert!(!methods.iter().any(|method| method == "thread/queue/add"));
+    }
+
+    #[test]
+    fn native_wake_recovery_concurrent_starts_consume_exact_submission_once() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let accepted_id = "10000000-0000-4000-8000-000000000071";
+        let queued_id = "queued-submission-71";
+        let queue_barrier = Arc::new(Barrier::new(2));
+        let history_barrier = Arc::new(Barrier::new(2));
+        let consumed = Arc::new(AtomicBool::new(false));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let history_calls = Arc::new(AtomicUsize::new(0));
+        let observed_messages = Arc::new(AtomicUsize::new(0));
+
+        let run = || {
+            let queue_barrier = Arc::clone(&queue_barrier);
+            let history_barrier = Arc::clone(&history_barrier);
+            let consumed = Arc::clone(&consumed);
+            let starts = Arc::clone(&starts);
+            let history_calls = Arc::clone(&history_calls);
+            let observed_messages = Arc::clone(&observed_messages);
+            std::thread::spawn(move || {
+                let db = rusqlite::Connection::open_in_memory().unwrap();
+                let accepted = HashSet::from([accepted_id.to_owned()]);
+                start_accepted_native_message(
+                    &db,
+                    RECOVERY_THREAD,
+                    &accepted,
+                    &mut |method, params| match method {
+                        "thread/read" => Ok(json!({"thread":{"status":{"type":"idle"}}})),
+                        "thread/queue/list" => {
+                            queue_barrier.wait();
+                            Ok(
+                                json!({"data":[{"id":queued_id,"clientUserMessageId":accepted_id}],"nextCursor":null}),
+                            )
+                        }
+                        "thread/turns/list" => {
+                            if history_calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                                history_barrier.wait();
+                                Ok(json!({"data":[],"nextCursor":null}))
+                            } else {
+                                observed_messages.fetch_add(1, Ordering::SeqCst);
+                                Ok(
+                                    json!({"data":[{"items":[{"type":"userMessage","clientId":accepted_id}]}],"nextCursor":null}),
+                                )
+                            }
+                        }
+                        "thread/queue/start" => {
+                            assert_eq!(params["queuedSubmissionId"], queued_id);
+                            starts.fetch_add(1, Ordering::SeqCst);
+                            if consumed
+                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                            {
+                                Ok(json!({"turn":{"id":"single-started-turn"}}))
+                            } else {
+                                Err(anyhow::anyhow!("queued submission not found: {queued_id}"))
+                            }
+                        }
+                        other => panic!("unexpected recovery RPC {other}"),
+                    },
+                )
+            })
+        };
+        let workers = (0..2).map(|_| run()).collect::<Vec<_>>();
+        let results = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>();
+
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(results.iter().filter(|result| result.is_err()).count(), 1);
+        assert_eq!(history_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(observed_messages.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn native_wake_retry_after_lost_start_response_does_not_repeat_consumed_submission() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let accepted_id = "10000000-0000-4000-8000-000000000072";
+        let queued_id = "queued-submission-72";
+        codex_wake::pr_ci_runtime::record_native_wake_recovery(
+            &db,
+            RECOVERY_THREAD,
+            "native_queue_resume_warning",
+            accepted_id,
+        )
+        .unwrap();
+        let accepted = HashSet::from([accepted_id.to_owned()]);
+        let mut consumed = false;
+        let mut start_calls = 0;
+        let mut methods = Vec::new();
+        let mut retry = |thread: &str, ids: &[String]| {
+            assert_eq!(ids, &[accepted_id.to_owned()]);
+            start_accepted_native_message(&db, thread, &accepted, &mut |method, params| {
+                methods.push(method.to_owned());
+                match method {
+                    "thread/read" => Ok(json!({"thread":{"status":{"type":"idle"}}})),
+                    "thread/queue/list" => Ok(
+                        json!({"data":[{"id":queued_id,"clientUserMessageId":accepted_id}],"nextCursor":null}),
+                    ),
+                    "thread/turns/list" => Ok(json!({"data":[],"nextCursor":null})),
+                    "thread/queue/start" => {
+                        assert_eq!(params["queuedSubmissionId"], queued_id);
+                        start_calls += 1;
+                        if std::mem::replace(&mut consumed, true) {
+                            Err(anyhow::anyhow!("queued submission already consumed"))
+                        } else {
+                            Err(anyhow::anyhow!("response lost after queue/start effect"))
+                        }
+                    }
+                    other => panic!("unexpected recovery RPC {other}"),
+                }
+            })
+        };
+
+        assert_eq!(
+            codex_wake::pr_ci_runtime::recover_native_wake_retries(&db, 1_001, &mut retry).unwrap(),
+            0
+        );
+        assert_eq!(recovery_row_count(&db), 1);
+        assert_eq!(
+            codex_wake::pr_ci_runtime::recover_native_wake_retries(&db, 2_001, &mut retry).unwrap(),
+            0
+        );
+        assert_eq!(recovery_row_count(&db), 1);
+        assert!(consumed);
+        assert_eq!(start_calls, 2);
+        assert_eq!(
+            methods.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "thread/read",
+                "thread/queue/list",
+                "thread/turns/list",
+                "thread/queue/start",
+                "thread/read",
+                "thread/queue/list",
+                "thread/turns/list",
+                "thread/queue/start"
+            ]
+        );
+        assert!(!methods.iter().any(|method| method == "thread/queue/add"));
+    }
+
+    #[test]
+    fn native_wake_recovery_starts_one_distinct_item_and_keeps_other_identities() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let first_id = "10000000-0000-4000-8000-000000000051";
+        let second_id = "10000000-0000-4000-8000-000000000052";
+        codex_wake::pr_ci_runtime::record_native_wake_recovery(
+            &db,
+            RECOVERY_THREAD,
+            "native_queue_resume_warning",
+            first_id,
+        )
+        .unwrap();
+        codex_wake::pr_ci_runtime::record_native_wake_recovery(
+            &db,
+            RECOVERY_THREAD,
+            "native_queue_resume_warning",
+            second_id,
+        )
+        .unwrap();
+        let mut remaining = vec![
+            json!({"id":"queue-first","clientUserMessageId":first_id}),
+            json!({"id":"queue-second","clientUserMessageId":second_id}),
+        ];
+        let mut executed = HashSet::new();
+        let started = std::cell::RefCell::new(Vec::new());
+        let mut retry = |thread: &str, ids: &[String]| {
+            assert_eq!(ids, &[first_id.to_owned(), second_id.to_owned()]);
+            let accepted_ids = ids.iter().cloned().collect();
+            start_accepted_native_message(&db, thread, &accepted_ids, &mut |method, params| {
+                match method {
+                    "thread/read" => Ok(json!({"thread":{"status":{"type":"idle"}}})),
+                    "thread/queue/list" => Ok(json!({"data":remaining,"nextCursor":null})),
+                    "thread/turns/list" => Ok(json!({
+                        "data":[{"items":executed.iter().map(|id| json!({"type":"userMessage","clientId":id})).collect::<Vec<_>>()}],
+                        "nextCursor":null
+                    })),
+                    "thread/queue/start" => {
+                        let queued_id = params["queuedSubmissionId"].as_str().unwrap();
+                        let item = remaining
+                            .iter()
+                            .position(|item| item["id"] == queued_id)
+                            .unwrap();
+                        let item = remaining.remove(item);
+                        executed.insert(item["clientUserMessageId"].as_str().unwrap().to_owned());
+                        started.borrow_mut().push(queued_id.to_owned());
+                        Ok(json!({"turn":{"id":"started-first"}}))
+                    }
+                    other => panic!("unexpected recovery RPC {other}"),
+                }
+            })
+        };
+
+        assert_eq!(
+            codex_wake::pr_ci_runtime::recover_native_wake_retries(&db, 1_001, &mut retry).unwrap(),
+            0
+        );
+        assert_eq!(recovery_row_count(&db), 1);
+        assert_eq!(started.borrow().as_slice(), ["queue-first"]);
+        assert_eq!(
+            codex_wake::pr_ci_runtime::recover_native_wake_retries(&db, 3_001, &mut retry).unwrap(),
+            1
+        );
+        assert_eq!(recovery_row_count(&db), 0);
+        assert_eq!(started.borrow().as_slice(), ["queue-first", "queue-second"]);
+    }
+
+    #[test]
+    fn unloaded_recovery_resumes_then_reconciles_without_readding() {
+        for resume_started_item in [false, true] {
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            let accepted_id = "10000000-0000-4000-8000-000000000053";
+            let queued_id = "queued-unloaded";
+            codex_wake::pr_ci_runtime::record_native_wake_recovery(
+                &db,
+                RECOVERY_THREAD,
+                "native_queue_resume_warning",
+                accepted_id,
+            )
+            .unwrap();
+            let accepted = HashSet::from([accepted_id.to_owned()]);
+            let reads = std::cell::Cell::new(0);
+            let history_reads = std::cell::Cell::new(0);
+            let starts = std::cell::Cell::new(0);
+            let methods = std::cell::RefCell::new(Vec::new());
+            let mut call = |method: &str, params: Value| {
+                methods.borrow_mut().push(method.to_owned());
+                match method {
+                    "thread/read" => {
+                        reads.set(reads.get() + 1);
+                        let status = if reads.get() == 1 {
+                            "notLoaded"
+                        } else if resume_started_item {
+                            "active"
+                        } else {
+                            "idle"
+                        };
+                        Ok(json!({"thread":{"status":{"type":status}}}))
+                    }
+                    "thread/resume" => {
+                        assert_eq!(params["threadId"], RECOVERY_THREAD);
+                        Ok(json!({"thread":{"id":RECOVERY_THREAD}}))
+                    }
+                    "thread/queue/list" => Ok(
+                        json!({"data":if resume_started_item { vec![] } else { vec![json!({"id":queued_id,"clientUserMessageId":accepted_id})] },"nextCursor":null}),
+                    ),
+                    "thread/turns/list" => {
+                        history_reads.set(history_reads.get() + 1);
+                        Ok(
+                            if resume_started_item || starts.get() > 0 || history_reads.get() > 2 {
+                                json!({"data":[{"items":[{"type":"userMessage","clientId":accepted_id}]}],"nextCursor":null})
+                            } else {
+                                json!({"data":[],"nextCursor":null})
+                            },
+                        )
+                    }
+                    "thread/queue/start" => {
+                        starts.set(starts.get() + 1);
+                        Ok(json!({"turn":{"id":"started-after-resume"}}))
+                    }
+                    other => panic!("unexpected recovery RPC {other}"),
+                }
+            };
+            let first = start_accepted_native_message(&db, RECOVERY_THREAD, &accepted, &mut call);
+            assert_eq!(reads.get(), 2);
+            assert_eq!(first.is_ok(), resume_started_item);
+            assert_eq!(starts.get(), 0);
+            assert!(
+                methods
+                    .borrow()
+                    .iter()
+                    .position(|method| method == "thread/resume")
+                    < methods
+                        .borrow()
+                        .iter()
+                        .position(|method| method == "thread/queue/list")
+            );
+            assert!(
+                !methods
+                    .borrow()
+                    .iter()
+                    .any(|method| method == "thread/queue/add")
+            );
+            if !resume_started_item {
+                assert!(
+                    start_accepted_native_message(&db, RECOVERY_THREAD, &accepted, &mut call,)
+                        .is_ok()
+                );
+                assert_eq!(starts.get(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn native_wake_recovery_scans_history_once_for_all_accepted_ids() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let ids = [
+            "10000000-0000-4000-8000-000000000054",
+            "10000000-0000-4000-8000-000000000055",
+        ];
+        for id in ids {
+            codex_wake::pr_ci_runtime::record_native_wake_recovery(
+                &db,
+                RECOVERY_THREAD,
+                "native_queue_resume_warning",
+                id,
+            )
+            .unwrap();
+        }
+        let accepted = ids.into_iter().map(str::to_owned).collect::<HashSet<_>>();
+        let mut pages = 0;
+        let result = start_accepted_native_message(
+            &db,
+            RECOVERY_THREAD,
+            &accepted,
+            &mut |method, params| match method {
+                "thread/read" => Ok(json!({"thread":{"status":{"type":"idle"}}})),
+                "thread/queue/list" => Ok(json!({"data":[],"nextCursor":null})),
+                "thread/turns/list" => {
+                    assert_eq!(params["limit"], 100);
+                    pages += 1;
+                    Ok(if pages < 101 {
+                        json!({"data":[{"items":[]}],"nextCursor":format!("page-{pages}")})
+                    } else {
+                        json!({"data":[{"items":[
+                            {"type":"userMessage","clientId":ids[0]},
+                            {"type":"userMessage","clientId":ids[1]}
+                        ]}],"nextCursor":null})
+                    })
+                }
+                other => panic!("unexpected recovery RPC {other}"),
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(pages, 101);
+    }
+
+    #[test]
+    fn history_scan_resumes_after_deadline_expires_between_pages_and_attempts() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let id = "10000000-0000-4000-8000-000000000057".to_owned();
+        let accepted = HashSet::from([id.clone()]);
+        let mut first_attempt_cursors = Vec::new();
+        let first = execution_evidence(&db, RECOVERY_THREAD, &accepted, &mut |method, params| {
+            assert_eq!(method, "thread/turns/list");
+            let cursor = params
+                .get("cursor")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            first_attempt_cursors.push(cursor.clone());
+            match cursor.as_deref() {
+                None => Ok(json!({"data":[],"nextCursor":"page-1"})),
+                Some("page-1") => Ok(json!({"data":[],"nextCursor":"page-2"})),
+                Some("page-2") => anyhow::bail!("15-second deadline expired before next page"),
+                other => panic!("unexpected cursor {other:?}"),
+            }
+        });
+        assert!(first.is_err());
+        assert_eq!(
+            first_attempt_cursors,
+            [None, Some("page-1".to_owned()), Some("page-2".to_owned())]
+        );
+
+        let other_id = "10000000-0000-4000-8000-000000000058".to_owned();
+        let other_accepted = HashSet::from([other_id.clone()]);
+        let mut other_cursors = Vec::new();
+        assert!(
+            execution_evidence(
+                &db,
+                RECOVERY_THREAD,
+                &other_accepted,
+                &mut |method, params| {
+                    assert_eq!(method, "thread/turns/list");
+                    let cursor = params
+                        .get("cursor")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    other_cursors.push(cursor.clone());
+                    match cursor.as_deref() {
+                        None => Ok(json!({"data":[],"nextCursor":"other-scope-page"})),
+                        Some("other-scope-page") => anyhow::bail!("15-second deadline expired"),
+                        other => panic!("unexpected cursor {other:?}"),
+                    }
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(other_cursors, [None, Some("other-scope-page".to_owned())]);
+
+        let mut retry_cursors = Vec::new();
+        let resumed = execution_evidence(&db, RECOVERY_THREAD, &accepted, &mut |method, params| {
+            assert_eq!(method, "thread/turns/list");
+            let cursor = params
+                .get("cursor")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            retry_cursors.push(cursor.clone());
+            assert_eq!(cursor.as_deref(), Some("page-2"));
+            Ok(json!({
+                "data":[{"items":[{"type":"userMessage","clientId":id}]}],
+                "nextCursor":null
+            }))
+        })
+        .unwrap();
+        assert_eq!(retry_cursors, [Some("page-2".to_owned())]);
+        assert_eq!(resumed, accepted);
+        let resumed_other = execution_evidence(
+            &db,
+            RECOVERY_THREAD,
+            &other_accepted,
+            &mut |method, params| {
+                assert_eq!(method, "thread/turns/list");
+                assert_eq!(params["cursor"], "other-scope-page");
+                Ok(json!({
+                    "data":[{"items":[{"type":"userMessage","clientId":other_id}]}],
+                    "nextCursor":null
+                }))
+            },
+        )
+        .unwrap();
+        assert_eq!(resumed_other, other_accepted);
+        let checkpoint_count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM native_history_scan_checkpoint",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(checkpoint_count, 0);
+    }
+
+    #[test]
+    fn recovery_rescans_negative_checkpoint_before_starting_queued_message() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let id = "10000000-0000-4000-8000-000000000061";
+        let queued_id = "queued-submission-61";
+        let accepted = HashSet::from([id.to_owned()]);
+        codex_wake::pr_ci_runtime::record_native_wake_recovery(
+            &db,
+            RECOVERY_THREAD,
+            "native_queue_resume_warning",
+            id,
+        )
+        .unwrap();
+
+        let first =
+            start_accepted_native_message(&db, RECOVERY_THREAD, &accepted, &mut |method, _| {
+                match method {
+                    "thread/read" => Ok(json!({"thread":{"status":{"type":"active"}}})),
+                    "thread/queue/list" => Ok(json!({"data":[
+                    {"id":queued_id,"clientUserMessageId":id}
+                ],"nextCursor":null})),
+                    "thread/turns/list" => Ok(json!({"data":[],"nextCursor":null})),
+                    other => panic!("unexpected recovery RPC {other}"),
+                }
+            });
+        assert!(first.is_err());
+        assert_eq!(recovery_row_count(&db), 1);
+        let checkpoint_count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM native_history_scan_checkpoint WHERE next_cursor=''",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            checkpoint_count, 1,
+            "the negative history scan was checkpointed"
+        );
+
+        let mut history_cursors = Vec::new();
+        let mut starts = 0;
+        let recovered =
+            codex_wake::pr_ci_runtime::recover_native_wake_retries(&db, 1_001, |thread, ids| {
+                assert_eq!(thread, RECOVERY_THREAD);
+                assert_eq!(ids, &[id.to_owned()]);
+                start_accepted_native_message(&db, thread, &accepted, &mut |method, params| {
+                    match method {
+                        "thread/read" => Ok(json!({"thread":{"status":{"type":"idle"}}})),
+                        "thread/queue/list" => Ok(json!({"data":[
+                            {"id":queued_id,"clientUserMessageId":id}
+                        ],"nextCursor":null})),
+                        "thread/turns/list" => {
+                            history_cursors.push(
+                                params
+                                    .get("cursor")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                            );
+                            Ok(json!({"data":[{"items":[{
+                                "type":"userMessage","clientId":id
+                            }]}],"nextCursor":null}))
+                        }
+                        "thread/queue/start" => {
+                            starts += 1;
+                            Ok(json!({"turn":{"id":"duplicate-start"}}))
+                        }
+                        other => panic!("unexpected recovery RPC {other}"),
+                    }
+                })
+            })
+            .unwrap();
+
+        assert_eq!(recovered, 0);
+        assert_eq!(
+            history_cursors,
+            [None],
+            "retry must reread history from the newest page"
+        );
+        assert_eq!(
+            starts, 0,
+            "history evidence must prevent another queue start"
+        );
+        assert_eq!(
+            recovery_row_count(&db),
+            1,
+            "uncertain recovery remains retryable"
+        );
+    }
+
+    #[test]
+    fn completed_history_checkpoint_survives_deadline_before_queue_start() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let id = "10000000-0000-4000-8000-000000000059".to_owned();
+        let accepted = HashSet::from([id.clone()]);
+        let queued_id = "queued-submission-59";
+        let mut history_calls = 0;
+        let first = start_accepted_native_message(
+            &db,
+            RECOVERY_THREAD,
+            &accepted,
+            &mut |method, params| match method {
+                "thread/read" => Ok(json!({"thread":{"status":{"type":"idle"}}})),
+                "thread/queue/list" => Ok(json!({"data":[
+                    {"id":queued_id,"clientUserMessageId":id}
+                ],"nextCursor":null})),
+                "thread/turns/list" => {
+                    history_calls += 1;
+                    let cursor = params.get("cursor").and_then(Value::as_str);
+                    Ok(match cursor {
+                        None => json!({"data":[],"nextCursor":"older-1"}),
+                        Some("older-1") => json!({"data":[],"nextCursor":"older-2"}),
+                        Some("older-2") => json!({"data":[],"nextCursor":null}),
+                        other => panic!("unexpected history cursor {other:?}"),
+                    })
+                }
+                "thread/queue/start" => {
+                    assert_eq!(params["queuedSubmissionId"], queued_id);
+                    Err(anyhow::Error::new(NativeWakeRecoveryDeadlineExpired))
+                }
+                other => panic!("unexpected recovery RPC {other}"),
+            },
+        );
+        assert!(first.is_err());
+        assert_eq!(history_calls, 3);
+
+        let mut retry_history_cursors = Vec::new();
+        let mut starts = 0;
+        let retry = start_accepted_native_message(
+            &db,
+            RECOVERY_THREAD,
+            &accepted,
+            &mut |method, params| match method {
+                "thread/read" => Ok(json!({"thread":{"status":{"type":"idle"}}})),
+                "thread/queue/list" => Ok(json!({"data":[
+                    {"id":queued_id,"clientUserMessageId":id}
+                ],"nextCursor":null})),
+                "thread/queue/start" => {
+                    assert_eq!(params["queuedSubmissionId"], queued_id);
+                    starts += 1;
+                    Ok(json!({"turn":{"id":"started-59"}}))
+                }
+                "thread/turns/list" => {
+                    retry_history_cursors.push(
+                        params
+                            .get("cursor")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    );
+                    Ok(if starts == 0 {
+                        json!({"data":[],"nextCursor":null})
+                    } else {
+                        json!({"data":[{"items":[{
+                            "type":"userMessage","clientId":id
+                        }]}],"nextCursor":null})
+                    })
+                }
+                other => panic!("unexpected recovery RPC {other}"),
+            },
+        );
+        assert!(retry.is_ok());
+        assert_eq!(starts, 1);
+        assert_eq!(retry_history_cursors, [None, None]);
+    }
+
+    #[test]
+    fn ambiguous_queue_start_timeout_invalidates_completed_history_checkpoint() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let id = "10000000-0000-4000-8000-000000000060".to_owned();
+        let accepted = HashSet::from([id.clone()]);
+        let queued_id = "queued-submission-60";
+        let first = start_accepted_native_message(
+            &db,
+            RECOVERY_THREAD,
+            &accepted,
+            &mut |method, params| match method {
+                "thread/read" => Ok(json!({"thread":{"status":{"type":"idle"}}})),
+                "thread/queue/list" => Ok(json!({"data":[
+                    {"id":queued_id,"clientUserMessageId":id}
+                ],"nextCursor":null})),
+                "thread/turns/list" => Ok(match params.get("cursor").and_then(Value::as_str) {
+                    None => json!({"data":[],"nextCursor":"older-1"}),
+                    Some("older-1") => json!({"data":[],"nextCursor":"older-2"}),
+                    Some("older-2") => json!({"data":[],"nextCursor":null}),
+                    other => panic!("unexpected history cursor {other:?}"),
+                }),
+                "thread/queue/start" => anyhow::bail!("response timed out after send"),
+                other => panic!("unexpected recovery RPC {other}"),
+            },
+        );
+        assert!(first.is_err());
+
+        let mut history_cursors = Vec::new();
+        let retry = start_accepted_native_message(
+            &db,
+            RECOVERY_THREAD,
+            &accepted,
+            &mut |method, params| match method {
+                "thread/read" => Ok(json!({"thread":{"status":{"type":"idle"}}})),
+                "thread/queue/list" => Ok(json!({"data":[],"nextCursor":null})),
+                "thread/turns/list" => {
+                    history_cursors.push(
+                        params
+                            .get("cursor")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    );
+                    Ok(json!({"data":[{"items":[{
+                        "type":"userMessage","clientId":id
+                    }]}],"nextCursor":null}))
+                }
+                "thread/queue/start" => panic!("must confirm evidence before retrying start"),
+                other => panic!("unexpected recovery RPC {other}"),
+            },
+        );
+        assert!(retry.is_ok());
+        assert_eq!(history_cursors, [None]);
+    }
+
+    #[test]
+    fn native_wake_recovery_defers_duplicate_queue_identity() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let id = "10000000-0000-4000-8000-000000000056";
+        let accepted = HashSet::from([id.to_owned()]);
+        let mut starts = 0;
+        let result =
+            start_accepted_native_message(&db, RECOVERY_THREAD, &accepted, &mut |method, _| {
+                match method {
+                    "thread/read" => Ok(json!({"thread":{"status":{"type":"idle"}}})),
+                    "thread/queue/list" => Ok(json!({"data":[
+                    {"id":"duplicate-a","clientUserMessageId":id},
+                    {"id":"duplicate-b","clientUserMessageId":id}
+                ],"nextCursor":null})),
+                    "thread/turns/list" => Ok(json!({"data":[],"nextCursor":null})),
+                    "thread/queue/start" => {
+                        starts += 1;
+                        Ok(json!({"turn":{"id":"unexpected"}}))
+                    }
+                    other => panic!("unexpected recovery RPC {other}"),
+                }
+            });
+        assert!(result.is_err());
+        assert_eq!(starts, 0);
+    }
+
+    #[test]
+    fn recovery_retains_executed_item_still_queued_across_overlapping_callbacks_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let mut db = rusqlite::Connection::open(&path).unwrap();
+        let id = "10000000-0000-4000-8000-000000000061";
+        codex_wake::pr_ci_runtime::record_native_wake_recovery(
+            &db,
+            RECOVERY_THREAD,
+            "native_queue_resume_warning",
+            id,
+        )
+        .unwrap();
+        record_exact_user_message(&mut db, id);
+        let calls = std::cell::Cell::new(0);
+        let observe = |thread: &str, ids: &[String]| -> Result<()> {
+            let accepted = ids.iter().cloned().collect();
+            start_accepted_native_message(&db, thread, &accepted, &mut |method, _| {
+                if method == "thread/read" {
+                    return Ok(json!({"thread":{"status":{"type":"idle"}}}));
+                }
+                assert_eq!(
+                    method, "thread/queue/list",
+                    "must not start, resume or resend"
+                );
+                calls.set(calls.get() + 1);
+                Ok(
+                    json!({"data":[{"id":"still-queued","clientUserMessageId":id}],"nextCursor":null}),
+                )
+            })
+        };
+        let recovered =
+            codex_wake::pr_ci_runtime::recover_native_wake_retries(&db, 1_001, |thread, ids| {
+                let nested =
+                    codex_wake::pr_ci_runtime::recover_native_wake_retries(&db, 2_002, &observe)?;
+                assert_eq!(nested, 0);
+                observe(thread, ids)
+            })
+            .unwrap();
+        assert_eq!(recovered, 0);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(recovery_row_count(&db), 1);
+        drop(db);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let recovered = codex_wake::pr_ci_runtime::recover_native_wake_retries(&db, 5_000, |thread, ids| {
+            let accepted = ids.iter().cloned().collect();
+            start_accepted_native_message(&db, thread, &accepted, &mut |method, _| {
+                if method == "thread/read" {
+                    return Ok(json!({"thread":{"status":{"type":"idle"}}}));
+                }
+                assert_eq!(method, "thread/queue/list");
+                Ok(json!({"data":[{"id":"still-queued","clientUserMessageId":id}],"nextCursor":null}))
+            })
+        }).unwrap();
+        assert_eq!(recovered, 0);
+        assert_eq!(recovery_row_count(&db), 1);
+    }
+
+    #[test]
+    fn recovery_does_not_clear_when_queue_identity_is_missing() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        let id = "10000000-0000-4000-8000-000000000062";
+        record_exact_user_message(&mut db, id);
+        let accepted = HashSet::from([id.to_owned()]);
+        let result =
+            start_accepted_native_message(&db, RECOVERY_THREAD, &accepted, &mut |method, _| {
+                if method == "thread/read" {
+                    return Ok(json!({"thread":{"status":{"type":"idle"}}}));
+                }
+                assert_eq!(method, "thread/queue/list");
+                Ok(json!({"data":[{"id":"unknown-identity"}],"nextCursor":null}))
+            });
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn native_wake_recovery_keeps_uncertainty_when_accepted_item_is_missing_or_thread_busy() {
+        let accepted_id = "10000000-0000-4000-8000-000000000041";
+        for (status, listed) in [
+            (
+                "idle",
+                json!({"data":[{"id":"other-item","clientUserMessageId":"other-client-id"}],"nextCursor":null}),
+            ),
+            (
+                "active",
+                json!({"data":[{"id":"queue-item-1","clientUserMessageId":accepted_id}],"nextCursor":null}),
+            ),
+        ] {
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            codex_wake::pr_ci_runtime::record_native_wake_recovery(
+                &db,
+                RECOVERY_THREAD,
+                "native_queue_resume_warning",
+                accepted_id,
+            )
+            .unwrap();
+            let accepted_ids = HashSet::from([accepted_id.to_owned()]);
+            let mut methods = Vec::new();
+            let recovered = codex_wake::pr_ci_runtime::recover_native_wake_retries(
+                &db,
+                1_001,
+                |thread, ids| {
+                    assert_eq!(ids, &[accepted_id.to_owned()]);
+                    start_accepted_native_message(&db, thread, &accepted_ids, &mut |method, _| {
+                        methods.push(method.to_owned());
+                        match method {
+                            "thread/read" => Ok(json!({"thread":{"status":{"type":status}}})),
+                            "thread/queue/list" => Ok(listed.clone()),
+                            "thread/turns/list" => Ok(json!({"data":[],"nextCursor":null})),
+                            "thread/queue/start" if status == "active" => Err(anyhow::anyhow!(
+                                "thread already has an active or pending turn"
+                            )),
+                            other => panic!("unexpected recovery RPC {other}"),
+                        }
+                    })
+                },
+            )
+            .unwrap();
+
+            assert_eq!(recovered, 0);
+            assert_eq!(recovery_row_count(&db), 1);
+            assert!(!methods.iter().any(|method| method == "thread/queue/start"));
+            assert!(!methods.iter().any(|method| method == "thread/queue/add"));
+        }
+    }
 
     #[test]
     fn funnel_cleanup_removes_only_unchanged_owned_path() {
