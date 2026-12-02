@@ -88,8 +88,8 @@ fn owned_table_catalog() -> Result<HashMap<String, TableDefinition>> {
     crate::circular_waits::initialize(&db)?;
     crate::delivery_evidence::initialize(&db)?;
     crate::pr_observation::initialize(&db)?;
-    crate::polling::pr_notifications::initialize(&db)?;
-    codex_wake::pr_ci::initialize(&db)?;
+    crate::pr_registration::initialize_registration(&db)?;
+    crate::initialize_coordinator_hook_events(&db)?;
     crate::result_conflicts::record(
         &db,
         "catalog",
@@ -647,6 +647,8 @@ mod tests {
             "observers",
             "result_reports",
             "automatic_pr_notification_listeners",
+            "automatic_pr_rules",
+            "coordinator_hook_events",
             "native_history_scan_checkpoint",
             "automatic_pr_event_journal_gc_state",
             "pr_ci_cleanup_uncertainties",
@@ -758,6 +760,49 @@ mod tests {
         .unwrap();
         drop(db);
         validate_external_database(&path).unwrap();
+    }
+
+    #[test]
+    fn external_cleanup_accepts_real_pr_registration_and_coordinator_capture() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state").join("state.sqlite3");
+        let mut db = crate::bridge::connect(&path).unwrap();
+        crate::pr_registration::register(
+            &mut db,
+            "owner/repo",
+            "7",
+            "11111111-1111-4111-8111-111111111111",
+        )
+        .unwrap();
+
+        crate::obligations::initialize(&db).unwrap();
+        let source = "11111111-1111-4111-8111-111111111111";
+        let coordinator = "22222222-2222-4222-8222-222222222222";
+        crate::obligations::register_coordinator(&db, source, coordinator).unwrap();
+        db.execute(
+            "INSERT INTO obligations(id,thread,kind,repo,resource,outcome,description)
+             VALUES('fixture',?1,'artifact','repo','release','available','Pending')",
+            [source],
+        )
+        .unwrap();
+        let mut config = crate::manager::Config::from_env().unwrap();
+        config.plugin_base = None;
+        config.state = temp.path().join("state");
+        config.db = path.clone();
+        config.codex = temp.path().join("missing-codex");
+        let event = serde_json::json!({
+            "hook_event_name":"Interrupt",
+            "session_id":source,
+            "turn_id":"turn-1"
+        });
+        assert_eq!(
+            crate::notify_coordinator(&config, &db, source, &event, true).unwrap(),
+            Some((coordinator.into(), "ready".into()))
+        );
+
+        drop(db);
+        remove_external_database(&path).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]

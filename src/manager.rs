@@ -1701,16 +1701,6 @@ fn execution_evidence(
     client_ids: &HashSet<String>,
     call: &mut impl FnMut(&str, Value) -> Result<Value>,
 ) -> Result<HashSet<String>> {
-    execution_evidence_with_completed_scan(db, thread, client_ids, false, call)
-}
-
-fn execution_evidence_with_completed_scan(
-    db: &rusqlite::Connection,
-    thread: &str,
-    client_ids: &HashSet<String>,
-    reuse_completed_scan: bool,
-    call: &mut impl FnMut(&str, Value) -> Result<Value>,
-) -> Result<HashSet<String>> {
     crate::delivery_evidence::initialize(db)?;
     let mut sorted_ids = client_ids.iter().collect::<Vec<_>>();
     sorted_ids.sort_unstable();
@@ -1761,9 +1751,6 @@ fn execution_evidence_with_completed_scan(
             .filter(|client_id| client_ids.contains(client_id)),
     );
     if completed {
-        if reuse_completed_scan {
-            return Ok(observed);
-        }
         seen_cursors.clear();
     }
     loop {
@@ -1916,18 +1903,7 @@ fn start_accepted_native_message(
             accepted_items.entry(client_id).or_default().push(queued_id);
         }
     }
-    let reuse_completed_scan = accepted_ids.iter().all(|client_id| {
-        accepted_items
-            .get(client_id.as_str())
-            .is_some_and(|queued_ids| queued_ids.len() == 1)
-    });
-    let mut observed = execution_evidence_with_completed_scan(
-        db,
-        thread,
-        accepted_ids,
-        reuse_completed_scan,
-        call,
-    )?;
+    let mut observed = execution_evidence(db, thread, accepted_ids, call)?;
     let queued_to_start = initial_items.iter().find_map(|item| {
         let client_id = item.get("clientUserMessageId")?.as_str()?;
         let queued_ids = accepted_items.get(client_id)?;
@@ -2715,6 +2691,95 @@ mod tests {
     }
 
     #[test]
+    fn recovery_rescans_negative_checkpoint_before_starting_queued_message() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let id = "10000000-0000-4000-8000-000000000061";
+        let queued_id = "queued-submission-61";
+        let accepted = HashSet::from([id.to_owned()]);
+        codex_wake::pr_ci_runtime::record_native_wake_recovery(
+            &db,
+            RECOVERY_THREAD,
+            "native_queue_resume_warning",
+            id,
+        )
+        .unwrap();
+
+        let first =
+            start_accepted_native_message(&db, RECOVERY_THREAD, &accepted, &mut |method, _| {
+                match method {
+                    "thread/read" => Ok(json!({"thread":{"status":{"type":"active"}}})),
+                    "thread/queue/list" => Ok(json!({"data":[
+                    {"id":queued_id,"clientUserMessageId":id}
+                ],"nextCursor":null})),
+                    "thread/turns/list" => Ok(json!({"data":[],"nextCursor":null})),
+                    other => panic!("unexpected recovery RPC {other}"),
+                }
+            });
+        assert!(first.is_err());
+        assert_eq!(recovery_row_count(&db), 1);
+        let checkpoint_count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM native_history_scan_checkpoint WHERE next_cursor=''",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            checkpoint_count, 1,
+            "the negative history scan was checkpointed"
+        );
+
+        let mut history_cursors = Vec::new();
+        let mut starts = 0;
+        let recovered =
+            codex_wake::pr_ci_runtime::recover_native_wake_retries(&db, 1_001, |thread, ids| {
+                assert_eq!(thread, RECOVERY_THREAD);
+                assert_eq!(ids, &[id.to_owned()]);
+                start_accepted_native_message(&db, thread, &accepted, &mut |method, params| {
+                    match method {
+                        "thread/read" => Ok(json!({"thread":{"status":{"type":"idle"}}})),
+                        "thread/queue/list" => Ok(json!({"data":[
+                            {"id":queued_id,"clientUserMessageId":id}
+                        ],"nextCursor":null})),
+                        "thread/turns/list" => {
+                            history_cursors.push(
+                                params
+                                    .get("cursor")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                            );
+                            Ok(json!({"data":[{"items":[{
+                                "type":"userMessage","clientId":id
+                            }]}],"nextCursor":null}))
+                        }
+                        "thread/queue/start" => {
+                            starts += 1;
+                            Ok(json!({"turn":{"id":"duplicate-start"}}))
+                        }
+                        other => panic!("unexpected recovery RPC {other}"),
+                    }
+                })
+            })
+            .unwrap();
+
+        assert_eq!(recovered, 0);
+        assert_eq!(
+            history_cursors,
+            [None],
+            "retry must reread history from the newest page"
+        );
+        assert_eq!(
+            starts, 0,
+            "history evidence must prevent another queue start"
+        );
+        assert_eq!(
+            recovery_row_count(&db),
+            1,
+            "uncertain recovery remains retryable"
+        );
+    }
+
+    #[test]
     fn completed_history_checkpoint_survives_deadline_before_queue_start() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         let id = "10000000-0000-4000-8000-000000000059".to_owned();
@@ -2751,6 +2816,7 @@ mod tests {
         assert_eq!(history_calls, 3);
 
         let mut retry_history_cursors = Vec::new();
+        let mut starts = 0;
         let retry = start_accepted_native_message(
             &db,
             RECOVERY_THREAD,
@@ -2762,6 +2828,7 @@ mod tests {
                 ],"nextCursor":null})),
                 "thread/queue/start" => {
                     assert_eq!(params["queuedSubmissionId"], queued_id);
+                    starts += 1;
                     Ok(json!({"turn":{"id":"started-59"}}))
                 }
                 "thread/turns/list" => {
@@ -2771,15 +2838,20 @@ mod tests {
                             .and_then(Value::as_str)
                             .map(str::to_owned),
                     );
-                    Ok(json!({"data":[{"items":[{
-                        "type":"userMessage","clientId":id
-                    }]}],"nextCursor":null}))
+                    Ok(if starts == 0 {
+                        json!({"data":[],"nextCursor":null})
+                    } else {
+                        json!({"data":[{"items":[{
+                            "type":"userMessage","clientId":id
+                        }]}],"nextCursor":null})
+                    })
                 }
                 other => panic!("unexpected recovery RPC {other}"),
             },
         );
         assert!(retry.is_ok());
-        assert_eq!(retry_history_cursors, [None]);
+        assert_eq!(starts, 1);
+        assert_eq!(retry_history_cursors, [None, None]);
     }
 
     #[test]

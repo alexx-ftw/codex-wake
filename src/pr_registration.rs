@@ -13,7 +13,7 @@ pub fn register(db: &mut Connection, repo: &str, number: &str, thread: &str) -> 
     Ok(())
 }
 
-fn initialize_registration(db: &Connection) -> Result<()> {
+pub(crate) fn initialize_registration(db: &Connection) -> Result<()> {
     crate::subscriptions::initialize(db)?;
     crate::rules::initialize(db)?;
     crate::polling::pr_notifications::initialize(db)?;

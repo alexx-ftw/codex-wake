@@ -1185,7 +1185,7 @@ fn notify_coordinator(
             turn.len() <= 255 && turn.bytes().all(|b| b.is_ascii_graphic()),
             "Invalid hook turn identifier"
         );
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS coordinator_hook_events (source TEXT NOT NULL, turn TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY(source, turn, kind))")?;
+        initialize_coordinator_hook_events(&tx)?;
         let already_seen: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM coordinator_hook_events WHERE source=?1 AND turn=?2 AND (kind='Interrupt' OR ?3=1))", rusqlite::params![source, turn, deferred], |r| r.get(0))?;
         if already_seen {
             tx.commit()?;
@@ -1310,6 +1310,11 @@ fn notify_coordinator(
         1,
     );
     Ok(Some((coordinator, state)))
+}
+
+pub(crate) fn initialize_coordinator_hook_events(db: &rusqlite::Connection) -> Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS coordinator_hook_events (source TEXT NOT NULL, turn TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY(source, turn, kind))")?;
+    Ok(())
 }
 
 fn process_interrupts(config: &manager::Config, db: &rusqlite::Connection) -> Result<usize> {
